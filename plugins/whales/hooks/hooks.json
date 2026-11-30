@@ -70,7 +70,7 @@
             "type": "command",
             "command": "${CLAUDE_PLUGIN_ROOT}/scripts/whales_hook.py",
             "args": ["--event", "ImageRead"],
-            "timeout": 10
+            "timeout": 60
           }
         ]
       }

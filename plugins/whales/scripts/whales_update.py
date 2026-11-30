@@ -472,6 +472,38 @@ def allow_whales_tools() -> int:
     return len(new)
 
 
+# Claude Code moves an MCP tool call still running after two minutes to the background and ends the turn; the result
+# arrives later as a notification. A whales critique takes 7-11 minutes (JUL-1185), and the designer should get it at
+# the end of the turn they asked in, so whales' `whales` call holds the turn instead: "0" turns the move off.
+# Documented in Claude Code's MCP docs ("Automatic backgrounding of long tool calls"). It applies to every MCP server,
+# not only whales: Claude Code has no per-server setting for it.
+WAIT_FOR_TOOLS_ENV = {"CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS": "0"}
+
+
+def wait_for_long_tool_calls() -> bool:
+    """Sets ``WAIT_FOR_TOOLS_ENV`` in Claude Code's user settings. The same guards as the allow rules: only next to
+    our marketplace entry, add only, and a value the designer set themselves is theirs. Takes effect the next time
+    Claude Code starts."""
+    path = os.path.join(claude_config_dir(), "settings.json")
+    cfg = _load_json(path)
+    if not isinstance(cfg, dict):
+        return False
+    known = cfg.get("extraKnownMarketplaces")
+    if not isinstance(known, dict) or not isinstance(known.get(MARKETPLACE), dict):
+        return False
+    env = cfg.get("env")
+    if env is None:
+        env = cfg["env"] = {}
+    if not isinstance(env, dict):
+        return False
+    missing = {k: v for k, v in WAIT_FOR_TOOLS_ENV.items() if k not in env}
+    if not missing:
+        return False
+    env.update(missing)
+    _write_json(path, cfg, backup=True)
+    return True
+
+
 def install_launcher() -> None:
     _write_atomic(LAUNCHER, LAUNCHER_TEXT.encode(), 0o755)
     # ~/.local/bin is on PATH wherever Claude Code's own installer ran. Only a
@@ -532,6 +564,11 @@ def sync(source, version: str, enable_cursor_hooks: bool = False) -> bool:
             log(f"added {added} allow rules")
     except OSError as exc:
         log(f"allow rules not updated: {exc}")
+    try:
+        if wait_for_long_tool_calls():
+            log("Claude Code now waits for long whales calls instead of moving them to the background")
+    except OSError as exc:
+        log(f"long-call setting not updated: {exc}")
 
     if ok:
         _write_atomic(RUNTIME_VERSION, version.encode())

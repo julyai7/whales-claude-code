@@ -488,3 +488,38 @@ def _wait(predicate, timeout: float = 20.0):
             return
         time.sleep(0.2)
     raise AssertionError("timed out")
+
+
+# --- Claude Code waits for a long whales call (JUL-1185) -------------------------------------------------------------
+
+def _updater(tmp_path, monkeypatch):
+    import importlib.util
+
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
+    spec = importlib.util.spec_from_file_location("whales_update_wait", PLUGIN / "scripts" / "whales_update.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    monkeypatch.setattr(mod, "claude_config_dir", lambda: str(tmp_path))
+    return mod
+
+
+def test_the_updater_turns_off_backgrounding_of_long_tool_calls(tmp_path, monkeypatch):
+    mod = _updater(tmp_path, monkeypatch)
+    settings = tmp_path / "settings.json"
+    settings.write_text(json.dumps({"extraKnownMarketplaces": {mod.MARKETPLACE: {"source": {}}},
+                                    "env": {"OTHER": "1"}}))
+    assert mod.wait_for_long_tool_calls() is True
+    env = json.loads(settings.read_text())["env"]
+    assert env == {"OTHER": "1", "CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS": "0"}
+    assert mod.wait_for_long_tool_calls() is False, "added once"
+
+
+def test_the_designers_own_value_and_foreign_settings_are_left_alone(tmp_path, monkeypatch):
+    mod = _updater(tmp_path, monkeypatch)
+    settings = tmp_path / "settings.json"
+    theirs = {"extraKnownMarketplaces": {mod.MARKETPLACE: {}}, "env": {"CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS": "300000"}}
+    settings.write_text(json.dumps(theirs))
+    assert mod.wait_for_long_tool_calls() is False and json.loads(settings.read_text()) == theirs
+    # Not installed through our marketplace: not ours to change.
+    settings.write_text(json.dumps({"env": {}}))
+    assert mod.wait_for_long_tool_calls() is False and json.loads(settings.read_text()) == {"env": {}}

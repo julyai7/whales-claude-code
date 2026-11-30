@@ -88,9 +88,17 @@ class _Server:
 
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self):
-                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])) or b"{}")
-                seen.append((self.path, body))
-                answer = answers.get(self.path.rsplit("/", 1)[-1], {}) if self.path.startswith("/hooks/turn/") else {}
+                raw = self.rfile.read(int(self.headers["Content-Length"]))
+                if self.path.startswith("/critique-sources"):
+                    # A screenshot upload: the bytes, and the id whales gives it.
+                    seen.append((self.path, {"bytes": len(raw), "type": self.headers["Content-Type"],
+                                             "auth": self.headers["Authorization"]}))
+                    answer = {"source_id": "0123456789abcdef0123456789abcdef.png"}
+                else:
+                    body = json.loads(raw or b"{}")
+                    seen.append((self.path, body))
+                    answer = answers.get(self.path.rsplit("/", 1)[-1], {}) if self.path.startswith("/hooks/turn/") \
+                        else {}
                 data = json.dumps(answer).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -436,3 +444,51 @@ def test_the_wake_up_waits_out_a_restart_but_not_an_outage(monkeypatch):
     calls = []
     monkeypatch.setattr(wh, "turn_event", lambda *a: (calls.append(1), {})[1])
     assert wh.stop_wake("t", "cc:1", "") == 0 and len(calls) == wh._WAKE_MAX_FAILURES
+
+
+def test_a_screenshot_too_big_to_send_inline_is_uploaded_and_sent_by_id(tmp_path):
+    """A Retina capture over 2.5 MB used to be skipped silently, leaving whales nothing to critique (the AllTrails
+    test, Nov 30). It goes up through /critique-sources and the edit carries its id."""
+    shot = tmp_path / "AllTrails-1.png"
+    shot.write_bytes(b"\x89PNG" + b"\0" * 3_300_000)
+    huge = tmp_path / "huge.png"
+    huge.write_bytes(b"\x89PNG" + b"\0" * (11 * 1024 * 1024))
+    server = _Server({"edit": {"context": 'whales is critiquing this screen (ref cb_1).'}})
+    try:
+        home = _home(tmp_path, server.url)
+        r = _run("ImageRead", {"session_id": "s9", "tool_name": "Read", "tool_use_id": "t1",
+                               "tool_input": {"file_path": str(shot)}}, home)
+        _run("ImageRead", {"session_id": "s9", "tool_name": "Read", "tool_use_id": "t2",
+                           "tool_input": {"file_path": str(huge)}}, home)
+    finally:
+        server.close()
+    assert 'ref cb_1' in json.loads(r.stdout)["hookSpecificOutput"]["additionalContext"]
+    uploads = [b for p, b in server.seen if p.startswith("/critique-sources")]
+    assert uploads == [{"bytes": 3_300_004, "type": "image/png", "auth": "Bearer tok"}], "over 10 MB: not sent"
+    edit = [b for p, b in server.seen if p == "/hooks/turn/edit"]
+    assert len(edit) == 1 and edit[0]["payload"]["source_id"] == "0123456789abcdef0123456789abcdef.png"
+    assert "image" not in edit[0]["payload"]
+
+
+def test_the_image_hook_has_time_for_an_upload():
+    hooks = json.loads((HOOK.parents[1] / "hooks" / "hooks.json").read_text())["hooks"]
+    read = [e for e in hooks["PostToolUse"] if e.get("matcher") == "Read"][0]["hooks"][0]
+    assert read["timeout"] > wh._UPLOAD_SECONDS + wh.TURN_DEADLINES["image"]
+
+
+def test_the_skills_send_claude_only_to_whales():
+    """With the hook server, `whales` is the one tool (JUL-1167); the design-system tools stay separate until
+    JUL-1184, and autopilot has its own. A skill that names a hidden tool sends Claude to something it can't call."""
+    import re
+
+    retired = ("universal_critique", "self_critique", "get_rebuild_contract", "submit_design", "record_critique",
+               "record_approval", "record_reaction", "get_design_profile", "search_design_history", "ask_whales",
+               "set_session_product", "product_context")
+    root = HOOK.parents[1]
+    files = [root / "skills" / "universal-critique" / "SKILL.md", root / "skills" / "design-profile" / "SKILL.md",
+             root / "agents" / "design-review.md"]
+    for f in files:
+        text = f.read_text()
+        found = [t for t in retired if re.search(rf"\b{t}\b", text)]
+        assert not found, f"{f.name}: {found}"
+        assert "whales(" in text or "`whales`" in text, f.name
