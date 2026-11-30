@@ -2123,8 +2123,27 @@ def turn_on() -> bool:
     return os.environ.get("WHALES_TURN", "").lower() not in ("0", "off", "false", "no")
 
 
+# Turn end and the wake-up wait minutes on whales and are asked once more when the connection drops (a server restart
+# or deploy): what they wait on lives on the server, so asking again picks the wait back up (JUL-1177). The server
+# streams keepalive spaces before its JSON on these, so a long wait is never silent; ``timeout`` is per read.
+_TURN_RETRIED = {"stop", "wake"}
+_TURN_RETRY_STATUSES = {502, 503, 504}
+_TURN_MIN_RETRY_S = 5.0
+
+
 def turn_event(url: str, token: str, event: str, body: dict, deadline: float) -> dict:
     """POST one event to the hook server and return its answer; ``{}`` on any failure, so the turn goes on."""
+    started = time.monotonic()
+    answer = _turn_post(url, token, event, body, deadline)
+    left = deadline - (time.monotonic() - started)
+    if answer is None and event in _TURN_RETRIED and left > _TURN_MIN_RETRY_S:
+        answer = _turn_post(url, token, event, body, left)
+    return answer if answer is not None else {}
+
+
+def _turn_post(url: str, token: str, event: str, body: dict, deadline: float):
+    """The server's answer; ``None`` when the connection failed (worth asking again); ``{}`` for an answer that
+    isn't usable (asking again would get the same)."""
     data = json.dumps({**body, "deadline_s": deadline}, default=str).encode("utf-8")
     request = urllib.request.Request(f"{url}/hooks/turn/{event}", data=data, method="POST", headers={
         "Content-Type": "application/json", "Authorization": f"Bearer {token}"})
@@ -2132,7 +2151,11 @@ def turn_event(url: str, token: str, event: str, body: dict, deadline: float) ->
         with urllib.request.urlopen(request, timeout=deadline + 1.5) as response:
             answer = json.loads(response.read() or b"{}")
             return answer if isinstance(answer, dict) else {}
-    except (urllib.error.URLError, OSError, TimeoutError, ValueError):
+    except urllib.error.HTTPError as exc:
+        return None if exc.code in _TURN_RETRY_STATUSES else {}
+    except (urllib.error.URLError, OSError, TimeoutError):
+        return None
+    except ValueError:
         return {}
 
 
@@ -2487,6 +2510,9 @@ def image_read(event: dict, token: str, session_key: str, folder: str) -> dict:
 # How long the wake-up keeps waiting in all (several requests, each at most TURN_DEADLINES["wake"]); hooks.json's
 # timeout for it is a little longer. A critique of a live page can take several minutes.
 WAKE_TOTAL_S = 840.0
+# Consecutive failed wake-up requests before it stops waiting, and the pause between them.
+_WAKE_MAX_FAILURES = 3
+_WAKE_FAILURE_PAUSE_S = 15.0
 
 
 def stop_wake(token: str, session_key: str, folder: str, total_s: float = WAKE_TOTAL_S) -> int:
@@ -2495,11 +2521,21 @@ def stop_wake(token: str, session_key: str, folder: str, total_s: float = WAKE_T
     out (the next hook delivers it then)."""
     body = {"client_session_id": session_key, "host": "claude_code", "cwd": folder or None, "event_id": ""}
     ends = time.monotonic() + total_s
+    failures = 0
     while True:
         left = ends - time.monotonic()
         if left < 10:
             return 0
         answer = turn_event(gateway_url(), token, "wake", body, min(TURN_DEADLINES["wake"], left - 5))
+        if answer == {}:
+            # No answer at all (the server always answers with its full shape): whales was unreachable, even after
+            # turn_event's retry. A restart passes, so keep waiting a little; an outage ends the wait.
+            failures += 1
+            if failures >= _WAKE_MAX_FAILURES:
+                return 0
+            time.sleep(min(_WAKE_FAILURE_PAUSE_S, max(0.0, ends - time.monotonic() - 10)))
+            continue
+        failures = 0
         context = answer.get("context") if isinstance(answer, dict) else None
         if isinstance(context, str) and context.strip():
             sys.stderr.write(context.strip() + "\n")

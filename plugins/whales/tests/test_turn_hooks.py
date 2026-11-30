@@ -362,3 +362,77 @@ def test_the_wake_up_keeps_asking_while_jobs_are_pending(monkeypatch):
     assert wh.stop_wake("t", "cc:1", "") == 2 and len(calls) == 3
     monkeypatch.setattr(wh, "turn_event", lambda *a: {"context": None, "refs": []})
     assert wh.stop_wake("t", "cc:1", "") == 0
+
+
+# --- a dropped connection is asked once more (JUL-1177) ----------------------------------------------------------
+
+class _Answer:
+    def __init__(self, raw: bytes):
+        self.raw = raw
+
+    def read(self):
+        return self.raw
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+def _urlopen(outcomes, calls):
+    import urllib.error
+
+    def fake(request, timeout):
+        calls.append({"event": request.full_url.rsplit("/", 1)[-1], "timeout": timeout,
+                      "deadline": json.loads(request.data)["deadline_s"]})
+        item = outcomes.pop(0)
+        if isinstance(item, int):
+            raise urllib.error.HTTPError(request.full_url, item, "x", {}, None)
+        if isinstance(item, Exception):
+            raise item
+        return _Answer(item)
+
+    return fake
+
+
+def test_a_dropped_stop_or_wake_is_asked_once_more(monkeypatch):
+    import urllib.error
+
+    for event in ("stop", "wake"):
+        for first in (ConnectionResetError("reset"), urllib.error.URLError("refused"), 503):
+            calls = []
+            monkeypatch.setattr(wh.urllib.request, "urlopen",
+                                _urlopen([first, b'   {"context": "graded"}'], calls))
+            assert wh.turn_event("http://gw", "t", event, {"client_session_id": "cc:1"}, 200) == {"context": "graded"}
+            assert len(calls) == 2 and calls[1]["deadline"] <= 200
+
+
+def test_no_retry_for_fast_events_real_answers_or_an_exhausted_deadline(monkeypatch):
+    calls = []
+    monkeypatch.setattr(wh.urllib.request, "urlopen", _urlopen([ConnectionResetError("reset")], calls))
+    assert wh.turn_event("http://gw", "t", "prompt", {"client_session_id": "cc:1"}, 25) == {} and len(calls) == 1
+    calls = []
+    monkeypatch.setattr(wh.urllib.request, "urlopen", _urlopen([401], calls))
+    assert wh.turn_event("http://gw", "t", "stop", {"client_session_id": "cc:1"}, 200) == {} and len(calls) == 1
+    calls = []
+    monkeypatch.setattr(wh.urllib.request, "urlopen", _urlopen([ConnectionResetError("reset")], calls))
+    assert wh.turn_event("http://gw", "t", "stop", {"client_session_id": "cc:1"}, 4) == {} and len(calls) == 1
+    calls = []
+    monkeypatch.setattr(wh.urllib.request, "urlopen", _urlopen([ConnectionResetError("a"), ConnectionResetError("b")], calls))
+    assert wh.turn_event("http://gw", "t", "wake", {"client_session_id": "cc:1"}, 200) == {} and len(calls) == 2
+
+
+def test_keepalive_spaces_before_the_json_parse():
+    assert json.loads(b"          " + b'{"context": "x"}') == {"context": "x"}
+
+
+def test_the_wake_up_waits_out_a_restart_but_not_an_outage(monkeypatch):
+    monkeypatch.setattr(wh.time, "sleep", lambda s: None)
+    answers = [{}, {"context": None, "refs": [{"handle": "cb_1", "state": "pending"}]},
+               {"context": 'ready: whales(ref="cb_1")', "refs": []}]
+    monkeypatch.setattr(wh, "turn_event", lambda *a: answers.pop(0))
+    assert wh.stop_wake("t", "cc:1", "") == 2, "one failed request is a restart: keep waiting"
+    calls = []
+    monkeypatch.setattr(wh, "turn_event", lambda *a: (calls.append(1), {})[1])
+    assert wh.stop_wake("t", "cc:1", "") == 0 and len(calls) == wh._WAKE_MAX_FAILURES
