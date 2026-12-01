@@ -246,6 +246,88 @@ def test_hooks_json_routes_the_tool_through_pretooluse():
     assert "whales_autopilot" in hooks["hooks"]["PreToolUse"][0]["matcher"]
 
 
+def test_hooks_json_sends_the_tools_answers_to_the_live_view_hook():
+    import re
+
+    post = json.loads((PLUGIN / "hooks" / "hooks.json").read_text())["hooks"]["PostToolUse"]
+    mine = [h for h in post if h["hooks"][0]["args"] == ["--event", "AutopilotResult"]]
+    assert len(mine) == 1 and re.search(mine[0]["matcher"], "mcp__plugin_whales_whales__whales_autopilot")
+    assert not re.search(mine[0]["matcher"], "mcp__whales__universal_critique")
+
+
+# --- the live view opens on every run (Dec 1) --------------------------------
+
+RUN = "0b6f8f3e-4a2d-4c1e-9a77-1f2e3d4c5b6a"
+WATCH = "https://be.test/autopilot/watch/eyJhbGciOi.eyJwdXJwb3Nl-_x.sig_Abc-123"
+
+
+def _answer(run=RUN, url=WATCH, encoded=False):
+    body = {"run_id": run, "status": "waiting_host", "watch_url": url, "message": f"First, give the designer {url}"}
+    content = json.dumps(body) if encoded else body
+    return {"session_id": "s1", "tool_name": "mcp__plugin_whales_whales__whales_autopilot",
+            "tool_input": {"action": "start"}, "tool_response": [{"type": "text", "text": content}]}
+
+
+class TestLiveView:
+    @pytest.fixture
+    def opened(self, gw, monkeypatch):
+        urls = []
+        monkeypatch.delenv("SSH_CONNECTION", raising=False)
+        monkeypatch.delenv("SSH_TTY", raising=False)
+        monkeypatch.delenv("WHALES_AUTOPILOT_OPEN", raising=False)
+        monkeypatch.setattr(wh.sys, "platform", "darwin")
+        monkeypatch.setattr(wh.subprocess, "Popen", lambda cmd, **k: urls.append(cmd))
+        return urls
+
+    def test_the_first_answer_of_a_run_opens_its_live_view_once(self, opened):
+        out = wh.autopilot_live_view(_answer(), "s1")
+        assert opened == [["open", WATCH]]
+        assert WATCH in out["systemMessage"] and "opened in your browser" in out["systemMessage"]
+        ctx = out["hookSpecificOutput"]["additionalContext"]
+        assert out["hookSpecificOutput"]["hookEventName"] == "PostToolUse" and WATCH in ctx and "steer" in ctx
+        assert wh.autopilot_live_view(_answer(), "s1") == {} and len(opened) == 1, "not on every step"
+
+    def test_a_new_run_or_a_new_session_opens_it_again(self, opened):
+        wh.autopilot_live_view(_answer(), "s1")
+        wh.autopilot_live_view(_answer(run=RUN.replace("0b6f", "1c70")), "s1")
+        wh.autopilot_live_view(_answer(), "s2")
+        assert len(opened) == 3
+
+    def test_the_link_is_found_in_a_json_encoded_answer(self, opened):
+        out = wh.autopilot_live_view(_answer(encoded=True), "s1")
+        assert opened == [["open", WATCH]] and out
+        assert wh.autopilot_live_view(_answer(encoded=True), "s1") == {}
+
+    def test_without_a_browser_the_designer_still_gets_the_link(self, opened, monkeypatch):
+        monkeypatch.setenv("SSH_CONNECTION", "1.2.3.4 22 5.6.7.8 22")
+        out = wh.autopilot_live_view(_answer(), "s1")
+        assert opened == [] and WATCH in out["systemMessage"] and "opened" not in out["systemMessage"]
+        assert "Give the designer" in out["hookSpecificOutput"]["additionalContext"]
+
+    def test_it_can_be_turned_off(self, opened, monkeypatch):
+        monkeypatch.setenv("WHALES_AUTOPILOT_OPEN", "0")
+        assert WATCH in wh.autopilot_live_view(_answer(), "s1")["systemMessage"] and opened == []
+
+    def test_other_tools_and_answers_without_a_link_do_nothing(self, opened):
+        other = {**_answer(), "tool_name": "mcp__whales__universal_critique"}
+        assert wh.autopilot_live_view(other, "s1") == {}
+        steer = {**_answer(), "tool_response": {"ok": True, "run_id": RUN, "status": "paused"}}
+        assert wh.autopilot_live_view(steer, "s1") == {} and opened == []
+
+    def test_through_main(self, opened, monkeypatch, capsys):
+        monkeypatch.setattr(sys, "argv", ["whales_hook.py", "--event", "AutopilotResult"])
+        monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(_answer())))
+        assert wh.main() == 0
+        out = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+        assert WATCH in out["systemMessage"] and opened == [["open", WATCH]]
+
+    def test_cursor_is_left_alone(self, opened, monkeypatch, capsys):
+        monkeypatch.setattr(sys, "argv", ["whales_hook.py", "--event", "AutopilotResult", "--source", "cursor_hook"])
+        monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(_answer())))
+        assert wh.main() == 0
+        assert capsys.readouterr().out.strip() == "" and opened == []
+
+
 # --- autopilot_shoot.py -------------------------------------------------------
 
 class TestShootArgs:
@@ -282,6 +364,34 @@ class TestShootArgs:
     def test_one_frame_keeps_the_engines_shape(self):
         assert shoot.per_frame([("board", {"x": 1})]) == {"x": 1}
         assert shoot.per_frame([("a", 1), ("b", 2)]) == {"a": 1, "b": 2}
+
+
+class TestShootScriptsByLink:
+    """Dec 1: an instruction gives the measuring scripts as links (scripts.lint_js_url), fetched by the helper."""
+
+    def test_a_link_is_fetched(self, monkeypatch):
+        import urllib.request
+
+        seen = []
+
+        def urlopen(url, timeout=None):
+            seen.append(url)
+            return _Response("x")
+        monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+        monkeypatch.setattr(_Response, "read", lambda self: b"() => 1")
+        assert shoot.read_script("https://be.test/autopilot/scripts/lint.js?v=abc") == "() => 1"
+        assert shoot.read_script("http://localhost:4400/autopilot/scripts/lint.js") == "() => 1"
+        assert seen == ["https://be.test/autopilot/scripts/lint.js?v=abc", "http://localhost:4400/autopilot/scripts/lint.js"]
+
+    def test_plain_http_elsewhere_is_refused(self, capsys):
+        with pytest.raises(SystemExit):
+            shoot.read_script("http://be.test/autopilot/scripts/lint.js")
+        assert "plain http" in capsys.readouterr().out
+
+    def test_a_file_still_works(self, tmp_path):
+        f = tmp_path / "lint.js"
+        f.write_text("() => 2")
+        assert shoot.read_script(str(f)) == "() => 2"
 
 
 class TestShootUpload:

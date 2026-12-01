@@ -116,8 +116,20 @@ def safe_name(name: str) -> str:
 
 
 def read_script(path: str | None) -> str | None:
+    """A measuring script: a file, or (Dec 1) the link the instruction gives, scripts.lint_js_url / conv_js_url,
+    fetched from whales. Links over https only (plain http just for a local backend)."""
     if not path:
         return None
+    if re.match(r"^https?://", path):
+        u = urlparse(path)
+        if u.scheme != "https" and u.hostname not in ("localhost", "127.0.0.1"):
+            fail(f"refusing to fetch a script over plain http: {path}")
+        from urllib.request import urlopen
+        try:
+            with urlopen(path, timeout=30) as resp:
+                return resp.read().decode("utf-8")
+        except OSError as e:
+            fail(f"could not fetch the script at {path}: {e}")
     with open(os.path.expanduser(path)) as fh:
         return fh.read()
 
@@ -322,8 +334,8 @@ def main(argv=None) -> int:
     parser.add_argument("--url", required=True, help="the app URL, or a file:// URL or path to a wireframe HTML")
     parser.add_argument("--frames", help="JSON list (or a file of it): names or {name, url_or_path?, selector?}")
     parser.add_argument("--viewport", help="WxH, e.g. 390x844 (default 1800x1000)")
-    parser.add_argument("--lint-js", help="file holding the instruction's scripts.lint_js")
-    parser.add_argument("--conv-js", help="file holding the instruction's scripts.conv_js")
+    parser.add_argument("--lint-js", help="scripts.lint_js_url as given, or a file holding scripts.lint_js")
+    parser.add_argument("--conv-js", help="scripts.conv_js_url as given, or a file holding scripts.conv_js")
     parser.add_argument("--walk", action="store_true", help="press up to 5 buttons per frame, report dead ones")
     parser.add_argument("--press", action="append",
                         help="panel step: press this control on the first frame (repeat to replay earlier presses)")
