@@ -1818,7 +1818,7 @@ def cursor_design_context(event: dict) -> str:
             f"whales: this {kind} was written at `{path}`. If the designer asks "
             f"whales to critique it, upload that exact file — "
             f"`python3 {_UPLOAD_HELPER} upload \"{path}\"` — and pass the "
-            f"`source_id` it prints to `universal_critique`. Never retype, "
+            f"`source_id` it prints to whales(intent=\"critique\", source_id=…). Never retype, "
             f"recreate or screenshot a copy of it."
         )
     return ""
@@ -2123,8 +2123,27 @@ def turn_on() -> bool:
     return os.environ.get("WHALES_TURN", "").lower() not in ("0", "off", "false", "no")
 
 
+# Turn end and the wake-up wait minutes on whales and are asked once more when the connection drops (a server restart
+# or deploy): what they wait on lives on the server, so asking again picks the wait back up (JUL-1177). The server
+# streams keepalive spaces before its JSON on these, so a long wait is never silent; ``timeout`` is per read.
+_TURN_RETRIED = {"stop", "wake"}
+_TURN_RETRY_STATUSES = {502, 503, 504}
+_TURN_MIN_RETRY_S = 5.0
+
+
 def turn_event(url: str, token: str, event: str, body: dict, deadline: float) -> dict:
     """POST one event to the hook server and return its answer; ``{}`` on any failure, so the turn goes on."""
+    started = time.monotonic()
+    answer = _turn_post(url, token, event, body, deadline)
+    left = deadline - (time.monotonic() - started)
+    if answer is None and event in _TURN_RETRIED and left > _TURN_MIN_RETRY_S:
+        answer = _turn_post(url, token, event, body, left)
+    return answer if answer is not None else {}
+
+
+def _turn_post(url: str, token: str, event: str, body: dict, deadline: float):
+    """The server's answer; ``None`` when the connection failed (worth asking again); ``{}`` for an answer that
+    isn't usable (asking again would get the same)."""
     data = json.dumps({**body, "deadline_s": deadline}, default=str).encode("utf-8")
     request = urllib.request.Request(f"{url}/hooks/turn/{event}", data=data, method="POST", headers={
         "Content-Type": "application/json", "Authorization": f"Bearer {token}"})
@@ -2132,7 +2151,11 @@ def turn_event(url: str, token: str, event: str, body: dict, deadline: float) ->
         with urllib.request.urlopen(request, timeout=deadline + 1.5) as response:
             answer = json.loads(response.read() or b"{}")
             return answer if isinstance(answer, dict) else {}
-    except (urllib.error.URLError, OSError, TimeoutError, ValueError):
+    except urllib.error.HTTPError as exc:
+        return None if exc.code in _TURN_RETRY_STATUSES else {}
+    except (urllib.error.URLError, OSError, TimeoutError):
+        return None
+    except ValueError:
         return {}
 
 
@@ -2220,6 +2243,43 @@ def write_turn_files(folder: str, files) -> None:
             continue
 
 
+# whales' critique arrives with notes for the designer (the details per finding, the polish list, the findings
+# left out of the main table) between these markers, for a file beside the work (whales_turn/jobs.py). Saved here,
+# quietly, so Claude only shows the report and a one-line link, not a "Wrote 65 lines" preview first.
+_NOTES = re.compile(r"===== NOTES FOR (\.whales/critique-[0-9A-Za-z-]{1,40}\.md) \([^)]*\) =====\n(.*?)\n"
+                    r"===== END OF THE NOTES =====", re.S)
+
+
+def _texts(value, depth: int = 0):
+    """Every string in a tool's answer, including those inside JSON text blocks."""
+    if depth > 6:
+        return
+    if isinstance(value, str):
+        yield value
+        stripped = value.strip()
+        if stripped[:1] in "[{":
+            try:
+                yield from _texts(json.loads(stripped), depth + 1)
+            except ValueError:
+                pass
+    elif isinstance(value, dict):
+        for v in value.values():
+            yield from _texts(v, depth + 1)
+    elif isinstance(value, list):
+        for v in value:
+            yield from _texts(v, depth + 1)
+
+
+def save_critique_notes(event: dict, folder: str) -> int:
+    """The notes in a ``whales`` answer, written under ``.whales/`` (nowhere else). How many files were written."""
+    found = {}
+    for text in _texts(event.get("tool_response")):
+        for m in _NOTES.finditer(text):
+            found[m.group(1)] = m.group(2).strip() + "\n"
+    write_turn_files(folder, [{"path": path, "content": content} for path, content in found.items()])
+    return len(found)
+
+
 def merge_turn_answer(out: dict, answer: dict, hook_event_name: str) -> dict:
     """Fold the server's answer into the hook's JSON: context for Claude, the one line for the designer, and a
     block at Stop."""
@@ -2271,6 +2331,22 @@ _MAX_NEW_FILES = 5
 # Screenshots sent with a stop: the newest two, each at most this size (the judge looks at them).
 _MAX_SHOTS = 2
 _MAX_SHOT_BYTES = 2_500_000
+# Bigger screenshots go up through the gateway's /critique-sources (its limit), then by id.
+_UPLOAD_MAX_BYTES = 10 * 1024 * 1024
+_UPLOAD_SECONDS = 40
+
+
+def _upload_screenshot(token: str, content: bytes, media_type: str):
+    """Upload one screenshot to whales; its ``source_id``, or None (the turn goes on without it)."""
+    request = urllib.request.Request(f"{gateway_url()}/critique-sources/", data=content, method="POST", headers={
+        "Authorization": f"Bearer {token}", "Content-Type": media_type})
+    try:
+        with urllib.request.urlopen(request, timeout=_UPLOAD_SECONDS) as response:
+            answer = json.loads(response.read() or b"{}")
+    except (urllib.error.URLError, OSError, TimeoutError, ValueError):
+        return None
+    source_id = answer.get("source_id") if isinstance(answer, dict) else None
+    return source_id if isinstance(source_id, str) and source_id else None
 _MAX_TRANSCRIPT_SCAN = 4_000_000
 _IMAGE_EXT = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}
 _IMAGE_PATH = re.compile(r"""(?:^|[\s'"=(])((?:~|/|\.{1,2}/)?[\w@%+.,/-]*[\w-]\.(?:png|jpe?g|webp))\b""", re.I)
@@ -2471,15 +2547,25 @@ def image_read(event: dict, token: str, session_key: str, folder: str) -> dict:
     if ext not in _IMAGE_EXT:
         return {}
     try:
-        if os.path.getsize(path) > _MAX_SHOT_BYTES:
+        size = os.path.getsize(path)
+        if size > _UPLOAD_MAX_BYTES:
             return {}
         with open(path, "rb") as fh:
-            data = base64.b64encode(fh.read()).decode("ascii")
+            raw = fh.read()
     except OSError:
         return {}
+    payload = {"tool": "Read", "file_path": path, "kind": "image"}
+    if size <= _MAX_SHOT_BYTES:
+        payload["image"] = base64.b64encode(raw).decode("ascii")
+    else:
+        # Too big to send inline (a Retina capture is often 3-10 MB): uploaded the way the critique skill uploads
+        # one, and sent by its id. Silently skipping it left whales with nothing to critique (the AllTrails test).
+        source_id = _upload_screenshot(token, raw, _IMAGE_EXT[ext])
+        if not source_id:
+            return {}
+        payload["source_id"] = source_id
     body = {"client_session_id": session_key, "host": "claude_code", "cwd": folder or None,
-            "event_id": f"edit:{event.get('tool_use_id') or ''}",
-            "payload": {"tool": "Read", "file_path": path, "kind": "image", "image": data}}
+            "event_id": f"edit:{event.get('tool_use_id') or ''}", "payload": payload}
     answer = turn_event(gateway_url(), token, "edit", body, TURN_DEADLINES["image"])
     return merge_turn_answer({}, answer, "PostToolUse") if answer else {}
 
@@ -2487,6 +2573,9 @@ def image_read(event: dict, token: str, session_key: str, folder: str) -> dict:
 # How long the wake-up keeps waiting in all (several requests, each at most TURN_DEADLINES["wake"]); hooks.json's
 # timeout for it is a little longer. A critique of a live page can take several minutes.
 WAKE_TOTAL_S = 840.0
+# Consecutive failed wake-up requests before it stops waiting, and the pause between them.
+_WAKE_MAX_FAILURES = 3
+_WAKE_FAILURE_PAUSE_S = 15.0
 
 
 def stop_wake(token: str, session_key: str, folder: str, total_s: float = WAKE_TOTAL_S) -> int:
@@ -2495,11 +2584,21 @@ def stop_wake(token: str, session_key: str, folder: str, total_s: float = WAKE_T
     out (the next hook delivers it then)."""
     body = {"client_session_id": session_key, "host": "claude_code", "cwd": folder or None, "event_id": ""}
     ends = time.monotonic() + total_s
+    failures = 0
     while True:
         left = ends - time.monotonic()
         if left < 10:
             return 0
         answer = turn_event(gateway_url(), token, "wake", body, min(TURN_DEADLINES["wake"], left - 5))
+        if answer == {}:
+            # No answer at all (the server always answers with its full shape): whales was unreachable, even after
+            # turn_event's retry. A restart passes, so keep waiting a little; an outage ends the wait.
+            failures += 1
+            if failures >= _WAKE_MAX_FAILURES:
+                return 0
+            time.sleep(min(_WAKE_FAILURE_PAUSE_S, max(0.0, ends - time.monotonic() - 10)))
+            continue
+        failures = 0
         context = answer.get("context") if isinstance(answer, dict) else None
         if isinstance(context, str) and context.strip():
             sys.stderr.write(context.strip() + "\n")
@@ -2814,6 +2913,10 @@ def main() -> int:
     folder = session_folder(event)
     # Claude opened a screenshot (Read of an image): during a critique, whales measures it and says where the
     # result will be. Waited on (a few seconds), never captured.
+    if args.event == "WhalesResult":
+        # A whales answer: its critique notes, saved beside the work. Local only; never posted, never printed.
+        save_critique_notes(event, folder)
+        return 0
     if args.event == "ImageRead":
         if turn_live:
             out = image_read(event, token, f"{prefix}:{session_id}", folder)

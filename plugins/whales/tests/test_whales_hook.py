@@ -1057,7 +1057,7 @@ class TestCursorHost:
         text = wh.cursor_design_context({"tool_name": "Write", "tool_input": {"file_path": path}})
         assert f"this {kind} was written at `{path}`" in text
         assert f'critique_source.py upload "{path}"' in text
-        assert "`source_id`" in text and "universal_critique" in text
+        assert "`source_id`" in text and 'whales(intent="critique", source_id=' in text
 
     def test_a_canvas_is_not_a_critique_source(self):
         text = wh.cursor_design_context({"file_path": "/w/board.canvas.tsx"})

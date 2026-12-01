@@ -1,6 +1,6 @@
 ---
 name: design-profile
-description: Apply the designer's own established design conventions — their colours, type, spacing, radii — when they want UI built or checked in their own style, and record what they accept or reject. Use when the designer asks for their conventions or style, asks whether something matches their design system, or gives feedback on a design. Triggers on "use my conventions", "in my style", "restyle this in my style", "does this match my design system". Not needed for UI work in general, and not for rebuilding a screen `universal_critique` critiqued — that rebuild follows the critiqued screen.
+description: Apply the designer's own established design conventions — their colours, type, spacing, radii — when they want UI built or checked in their own style, through the `whales` tool. Use when the designer asks for their conventions or style, asks whether something matches their design system, asks what they did before, or reacts to a design. Triggers on "use my conventions", "in my style", "restyle this in my style", "does this match my design system", "how did I handle this last time". Not for rebuilding a screen whales critiqued — that rebuild follows the critiqued screen.
 ---
 
 # Designing with this designer's own conventions
@@ -8,57 +8,40 @@ description: Apply the designer's own established design conventions — their c
 whales holds this designer's established conventions, derived from their real
 past work — Figma files, live sites, and designs they have already accepted or
 rejected. The point of this skill is that you stop guessing at values they have
-already decided.
+already decided. Everything goes through the `whales` tool; pass
+`client_session_id` on every call.
 
 ## When they want their own conventions
 
-This is not a step for every piece of UI. Use it when the designer wants the
-work in their own style — they say so, or they ask whether something matches
-their conventions. When they do, call `get_design_profile` before you write,
-not after a first draft, because a draft
-built on invented values has to be thrown away rather than nudged, and because
-"I'll check it against the profile afterwards" reliably becomes a restyle pass
-that loses whatever was good about the draft.
+Not a step for every piece of UI: use it when the designer wants the work in
+their own style, or asks whether something matches their conventions. Then,
+**before you write**, ask whales with their words, e.g.
+`whales(request="their conventions for building a pricing page")`. A draft
+built on invented values has to be thrown away rather than nudged.
 
-Pass `product` when you know which product this is for. Their products can
-genuinely disagree with each other, so an unscoped read returns everything
-rather than an average, and an average of two products' palettes is a palette
-neither of them uses.
+Pass `product` only when you know it exactly. Their products can genuinely
+disagree, and an average of two products' palettes is a palette neither uses.
 
 **Use what it returns literally.** If it states a spacing base unit, use
-multiples of it. If it names six colours, use those six. A value that is not in
-the profile is a value you are inventing on the designer's behalf — sometimes
-correct, but it should be a deliberate, stated choice, never a silent one.
+multiples of it. If it names six colours, use those six. A value that isn't in
+it is one you are inventing on the designer's behalf — sometimes right, but
+say so; never silently.
 
-If the profile comes back empty, say so plainly and design from first
-principles. An empty profile is a real and expected state for a designer whose
-history has not been imported yet; treating it as a failure, or padding it with
-generic "modern SaaS" defaults presented as theirs, is worse than saying it's
-empty.
+If whales has no conventions yet, say so plainly and design from first
+principles. Don't pad the gap with generic defaults presented as theirs.
 
 ## When you need to know what they did before
 
-Call `search_design_history` rather than reasoning from this conversation.
-"How did I handle nav hierarchy last time?" has an actual recorded answer, and
-inferring one from the current thread produces a confident guess that reads
-exactly like a real memory.
+Ask `whales` rather than reasoning from this conversation. "How did I handle
+nav hierarchy last time?" has an actual recorded answer; an inferred one reads
+exactly like a real memory and isn't. Call it again for each follow-up.
 
 ## After you produce or revise a design
 
-Call `submit_design` with the HTML and the product — except for a rebuild of a
-screen `universal_critique` critiqued, which is measured against that screen,
-not against the designer's conventions. It returns a conformance
-articulation: which of their established conventions this matches, and which
-values fall outside them.
-
-**Report that back, including the parts that fail.** The out-of-convention list
-is the useful half — it is the difference between "here's a design" and "here's
-a design, and these four values aren't ones you've used before." Quietly
-dropping the mismatches removes the only reason the call was worth making.
-
-Re-submitting a revision for the same product is also how the system learns:
-the diff against your previous submission becomes a real signal about what they
-actually changed, with no extra step from anyone.
+whales checks the turn against their conventions at the end of it and sends
+back what falls outside them. Fix what it reports, and tell the designer which
+values are ones they haven't used before — the out-of-convention list is the
+useful half.
 
 ## After you build something that only shows when someone acts
 
@@ -82,32 +65,20 @@ built one of those, write a recipe so the next capture reaches it:
 Use selectors that survive a restyle (roles, labels, `data-` attributes), not
 utility classes. Tell the designer in one line that you added it.
 
-## When they react to a design you built
+## When they react
 
-This is for a design you built and submitted with `submit_design` in this
-session. A reaction to a whales critique goes with that critique's
-`critique_id` instead (see the universal-critique skill).
-
-- They give feedback, however brief → `record_critique` with **their words**,
-  not your paraphrase. "Too heavy" is the signal; "the user requested reduced
-  visual weight" is your interpretation of the signal, and the interpretation
-  is what the classifier is for.
-- They accept it as-is → `record_approval`. Not for a plan or proposal, only
-  for a design they have seen built.
-
-Both are quick and both matter more than they look: an approval is the only
-positive evidence in the system. Without it, every convention is inferred from
-complaints.
+- To a whales critique → `whales(intent="feedback", request=<their words>,
+  critique_id=…)`, or `whales(intent="approve", critique_id=…)` when they
+  accept it (see the universal-critique skill).
+- To a design you built → whales reads their reaction from the conversation;
+  there's nothing to call. Don't paraphrase it back to them as a rule.
 
 ## Don't
 
 - When the designer wants their conventions, don't generate UI first and
-  reconcile with the profile afterwards.
-- Don't apply the profile to a `universal_critique` rebuild — the critiqued
-  screen is the reference there.
+  reconcile afterwards.
+- Don't apply their conventions to a rebuild of a screen whales critiqued — the
+  critiqued screen is the reference there.
 - Don't merge conventions across products, or present one product's palette as
   the designer's general taste.
-- Don't paraphrase a critique into `record_critique`.
-- Don't report only the conventions a design matched.
-- Don't invent values to fill a gap in the profile without saying that's what
-  you're doing.
+- Don't invent values to fill a gap without saying that's what you're doing.

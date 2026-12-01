@@ -88,9 +88,17 @@ class _Server:
 
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self):
-                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])) or b"{}")
-                seen.append((self.path, body))
-                answer = answers.get(self.path.rsplit("/", 1)[-1], {}) if self.path.startswith("/hooks/turn/") else {}
+                raw = self.rfile.read(int(self.headers["Content-Length"]))
+                if self.path.startswith("/critique-sources"):
+                    # A screenshot upload: the bytes, and the id whales gives it.
+                    seen.append((self.path, {"bytes": len(raw), "type": self.headers["Content-Type"],
+                                             "auth": self.headers["Authorization"]}))
+                    answer = {"source_id": "0123456789abcdef0123456789abcdef.png"}
+                else:
+                    body = json.loads(raw or b"{}")
+                    seen.append((self.path, body))
+                    answer = answers.get(self.path.rsplit("/", 1)[-1], {}) if self.path.startswith("/hooks/turn/") \
+                        else {}
                 data = json.dumps(answer).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -362,3 +370,158 @@ def test_the_wake_up_keeps_asking_while_jobs_are_pending(monkeypatch):
     assert wh.stop_wake("t", "cc:1", "") == 2 and len(calls) == 3
     monkeypatch.setattr(wh, "turn_event", lambda *a: {"context": None, "refs": []})
     assert wh.stop_wake("t", "cc:1", "") == 0
+
+
+# --- a dropped connection is asked once more (JUL-1177) ----------------------------------------------------------
+
+class _Answer:
+    def __init__(self, raw: bytes):
+        self.raw = raw
+
+    def read(self):
+        return self.raw
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+def _urlopen(outcomes, calls):
+    import urllib.error
+
+    def fake(request, timeout):
+        calls.append({"event": request.full_url.rsplit("/", 1)[-1], "timeout": timeout,
+                      "deadline": json.loads(request.data)["deadline_s"]})
+        item = outcomes.pop(0)
+        if isinstance(item, int):
+            raise urllib.error.HTTPError(request.full_url, item, "x", {}, None)
+        if isinstance(item, Exception):
+            raise item
+        return _Answer(item)
+
+    return fake
+
+
+def test_a_dropped_stop_or_wake_is_asked_once_more(monkeypatch):
+    import urllib.error
+
+    for event in ("stop", "wake"):
+        for first in (ConnectionResetError("reset"), urllib.error.URLError("refused"), 503):
+            calls = []
+            monkeypatch.setattr(wh.urllib.request, "urlopen",
+                                _urlopen([first, b'   {"context": "graded"}'], calls))
+            assert wh.turn_event("http://gw", "t", event, {"client_session_id": "cc:1"}, 200) == {"context": "graded"}
+            assert len(calls) == 2 and calls[1]["deadline"] <= 200
+
+
+def test_no_retry_for_fast_events_real_answers_or_an_exhausted_deadline(monkeypatch):
+    calls = []
+    monkeypatch.setattr(wh.urllib.request, "urlopen", _urlopen([ConnectionResetError("reset")], calls))
+    assert wh.turn_event("http://gw", "t", "prompt", {"client_session_id": "cc:1"}, 25) == {} and len(calls) == 1
+    calls = []
+    monkeypatch.setattr(wh.urllib.request, "urlopen", _urlopen([401], calls))
+    assert wh.turn_event("http://gw", "t", "stop", {"client_session_id": "cc:1"}, 200) == {} and len(calls) == 1
+    calls = []
+    monkeypatch.setattr(wh.urllib.request, "urlopen", _urlopen([ConnectionResetError("reset")], calls))
+    assert wh.turn_event("http://gw", "t", "stop", {"client_session_id": "cc:1"}, 4) == {} and len(calls) == 1
+    calls = []
+    monkeypatch.setattr(wh.urllib.request, "urlopen", _urlopen([ConnectionResetError("a"), ConnectionResetError("b")], calls))
+    assert wh.turn_event("http://gw", "t", "wake", {"client_session_id": "cc:1"}, 200) == {} and len(calls) == 2
+
+
+def test_keepalive_spaces_before_the_json_parse():
+    assert json.loads(b"          " + b'{"context": "x"}') == {"context": "x"}
+
+
+def test_the_wake_up_waits_out_a_restart_but_not_an_outage(monkeypatch):
+    monkeypatch.setattr(wh.time, "sleep", lambda s: None)
+    answers = [{}, {"context": None, "refs": [{"handle": "cb_1", "state": "pending"}]},
+               {"context": 'ready: whales(ref="cb_1")', "refs": []}]
+    monkeypatch.setattr(wh, "turn_event", lambda *a: answers.pop(0))
+    assert wh.stop_wake("t", "cc:1", "") == 2, "one failed request is a restart: keep waiting"
+    calls = []
+    monkeypatch.setattr(wh, "turn_event", lambda *a: (calls.append(1), {})[1])
+    assert wh.stop_wake("t", "cc:1", "") == 0 and len(calls) == wh._WAKE_MAX_FAILURES
+
+
+def test_a_screenshot_too_big_to_send_inline_is_uploaded_and_sent_by_id(tmp_path):
+    """A Retina capture over 2.5 MB used to be skipped silently, leaving whales nothing to critique (the AllTrails
+    test, Nov 30). It goes up through /critique-sources and the edit carries its id."""
+    shot = tmp_path / "AllTrails-1.png"
+    shot.write_bytes(b"\x89PNG" + b"\0" * 3_300_000)
+    huge = tmp_path / "huge.png"
+    huge.write_bytes(b"\x89PNG" + b"\0" * (11 * 1024 * 1024))
+    server = _Server({"edit": {"context": 'whales is critiquing this screen (ref cb_1).'}})
+    try:
+        home = _home(tmp_path, server.url)
+        r = _run("ImageRead", {"session_id": "s9", "tool_name": "Read", "tool_use_id": "t1",
+                               "tool_input": {"file_path": str(shot)}}, home)
+        _run("ImageRead", {"session_id": "s9", "tool_name": "Read", "tool_use_id": "t2",
+                           "tool_input": {"file_path": str(huge)}}, home)
+    finally:
+        server.close()
+    assert 'ref cb_1' in json.loads(r.stdout)["hookSpecificOutput"]["additionalContext"]
+    uploads = [b for p, b in server.seen if p.startswith("/critique-sources")]
+    assert uploads == [{"bytes": 3_300_004, "type": "image/png", "auth": "Bearer tok"}], "over 10 MB: not sent"
+    edit = [b for p, b in server.seen if p == "/hooks/turn/edit"]
+    assert len(edit) == 1 and edit[0]["payload"]["source_id"] == "0123456789abcdef0123456789abcdef.png"
+    assert "image" not in edit[0]["payload"]
+
+
+def test_the_image_hook_has_time_for_an_upload():
+    hooks = json.loads((HOOK.parents[1] / "hooks" / "hooks.json").read_text())["hooks"]
+    read = [e for e in hooks["PostToolUse"] if e.get("matcher") == "Read"][0]["hooks"][0]
+    assert read["timeout"] > wh._UPLOAD_SECONDS + wh.TURN_DEADLINES["image"]
+
+
+def test_the_skills_send_claude_only_to_whales():
+    """With the hook server, `whales` is the one tool (JUL-1167); the design-system tools stay separate until
+    JUL-1184, and autopilot has its own. A skill that names a hidden tool sends Claude to something it can't call."""
+    import re
+
+    retired = ("universal_critique", "self_critique", "get_rebuild_contract", "submit_design", "record_critique",
+               "record_approval", "record_reaction", "get_design_profile", "search_design_history", "ask_whales",
+               "set_session_product", "product_context")
+    root = HOOK.parents[1]
+    files = [root / "skills" / "universal-critique" / "SKILL.md", root / "skills" / "design-profile" / "SKILL.md",
+             root / "agents" / "design-review.md"]
+    for f in files:
+        text = f.read_text()
+        found = [t for t in retired if re.search(rf"\b{t}\b", text)]
+        assert not found, f"{f.name}: {found}"
+        assert "whales(" in text or "`whales`" in text, f.name
+
+
+def test_a_critiques_notes_are_saved_quietly_beside_the_work(tmp_path):
+    """whales' answer carries the notes the designer doesn't need on screen; the hook on the whales tool saves them
+    under .whales/ so Claude shows only the report and a one-line link (Nov 30)."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    notes = "**Other findings**\n\n| x | y |\n\n**Polish: 7 small inconsistencies**"
+    result = ("REPORT…\n===== NOTES FOR .whales/critique-b52d996b.md (the whales plugin saves these to that file; "
+              f"don't write or show them) =====\n{notes}\n===== END OF THE NOTES =====")
+    sneaky = result.replace(".whales/critique-b52d996b.md", ".whales/../../evil.md")
+    server = _Server({})
+    try:
+        home = _home(tmp_path, server.url)
+        r = _run("WhalesResult", {"session_id": "s7", "cwd": str(repo), "tool_name": "mcp__whales__whales",
+                                  "tool_response": [{"type": "text", "text": json.dumps(
+                                      {"status": "ok", "ref": "cb_1", "result": result})}]}, home)
+        _run("WhalesResult", {"session_id": "s7", "cwd": str(repo), "tool_name": "mcp__whales__whales",
+                              "tool_response": {"result": sneaky}}, home)
+    finally:
+        server.close()
+    assert r.returncode == 0 and r.stdout.strip() == "", "nothing shown"
+    saved = repo / ".whales" / "critique-b52d996b.md"
+    assert saved.read_text() == notes + "\n"
+    assert (repo / ".whales" / ".gitignore").read_text() == "*\n"
+    assert not (tmp_path / "evil.md").exists() and not list(tmp_path.glob("**/evil.md"))
+    assert server.seen == [], "local only: nothing is posted"
+
+
+def test_the_whales_tool_has_a_notes_hook():
+    hooks = json.loads((HOOK.parents[1] / "hooks" / "hooks.json").read_text())["hooks"]
+    entry = [e for e in hooks["PostToolUse"] if e.get("matcher") == "^mcp__.+__whales$"][0]["hooks"][0]
+    assert entry["args"] == ["--event", "WhalesResult"]
