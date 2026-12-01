@@ -9,10 +9,13 @@ whales writes the critique; you get the screen to it, wait for it, and relay
 it. Everything goes through the `whales` tool. Pass `client_session_id` on
 every call.
 
-whales asks before a critique starts ("This will take about 8 minutes. Reply
-**proceed with whales** with the screen's goal and the product"). The goal and
-product the designer gives there are passed on for you: don't ask for them
-again, and don't wait on a goal to start.
+whales asks once before a critique starts, and you write that message: look at
+the screen and fill in whales' read of its goal and its product, e.g. "This
+will take about 8 minutes. My read of the goal: help hikers decide whether
+this trail fits them. Product: AllTrails. Reply **proceed with whales**, or
+correct either." whales keeps the screenshot you opened. When the designer
+goes ahead, the critique starts with the goal and product they confirmed or
+corrected: don't ask for them again.
 
 **The rule behind every step: whales gets the real file.** Never retype a page
 into a tool call, never recreate a screen to stand in for it, and never
@@ -22,7 +25,7 @@ screenshot a copy.
 
 **A screenshot or image on disk** (pasted, dragged in from Finder, or one you
 took): open it with Read. whales picks it up from there — even a large one —
-starts its critique and tells you its ref (`cb_1`). Then call
+and, once the designer goes ahead, tells you its ref (`cb_1`). Then call
 `whales(ref="cb_1", client_session_id=…)`: it waits until the critique is done,
 often several minutes.
 
@@ -49,12 +52,15 @@ client_session_id=…)`. A Figma link critiques every screen in the file.
 though you can see the screen. A second analysis the designer can't tell apart
 from whales' is worse than waiting.
 
-## 2. Relay the critique
+## 2. Show the critique
 
-The result carries the critique. Relay it as its own text says — faithfully,
-keeping its table as a table, without adding scores or jargon — and follow
-what comes after it: offer, in one line, to build an updated version, and
-don't build unless they ask.
+whales reviews its own critique against the goal and the designer's
+conventions before handing it over, so what you get is the final version.
+Show the report between its markers exactly as written, once — at most one
+short line of your own before it, no findings of your own — write the notes
+that come with it to the file it names without showing them, and end with the
+one-line link to that file. Then offer, in one line, to build an updated
+version, and don't build unless they ask.
 
 If it instead says whales couldn't settle the screen's goal, ask the designer
 what the screen should achieve, then call `whales(intent="critique",
