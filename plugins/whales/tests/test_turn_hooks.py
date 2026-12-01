@@ -492,3 +492,36 @@ def test_the_skills_send_claude_only_to_whales():
         found = [t for t in retired if re.search(rf"\b{t}\b", text)]
         assert not found, f"{f.name}: {found}"
         assert "whales(" in text or "`whales`" in text, f.name
+
+
+def test_a_critiques_notes_are_saved_quietly_beside_the_work(tmp_path):
+    """whales' answer carries the notes the designer doesn't need on screen; the hook on the whales tool saves them
+    under .whales/ so Claude shows only the report and a one-line link (Nov 30)."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    notes = "**Other findings**\n\n| x | y |\n\n**Polish: 7 small inconsistencies**"
+    result = ("REPORT…\n===== NOTES FOR .whales/critique-b52d996b.md (the whales plugin saves these to that file; "
+              f"don't write or show them) =====\n{notes}\n===== END OF THE NOTES =====")
+    sneaky = result.replace(".whales/critique-b52d996b.md", ".whales/../../evil.md")
+    server = _Server({})
+    try:
+        home = _home(tmp_path, server.url)
+        r = _run("WhalesResult", {"session_id": "s7", "cwd": str(repo), "tool_name": "mcp__whales__whales",
+                                  "tool_response": [{"type": "text", "text": json.dumps(
+                                      {"status": "ok", "ref": "cb_1", "result": result})}]}, home)
+        _run("WhalesResult", {"session_id": "s7", "cwd": str(repo), "tool_name": "mcp__whales__whales",
+                              "tool_response": {"result": sneaky}}, home)
+    finally:
+        server.close()
+    assert r.returncode == 0 and r.stdout.strip() == "", "nothing shown"
+    saved = repo / ".whales" / "critique-b52d996b.md"
+    assert saved.read_text() == notes + "\n"
+    assert (repo / ".whales" / ".gitignore").read_text() == "*\n"
+    assert not (tmp_path / "evil.md").exists() and not list(tmp_path.glob("**/evil.md"))
+    assert server.seen == [], "local only: nothing is posted"
+
+
+def test_the_whales_tool_has_a_notes_hook():
+    hooks = json.loads((HOOK.parents[1] / "hooks" / "hooks.json").read_text())["hooks"]
+    entry = [e for e in hooks["PostToolUse"] if e.get("matcher") == "^mcp__.+__whales$"][0]["hooks"][0]
+    assert entry["args"] == ["--event", "WhalesResult"]

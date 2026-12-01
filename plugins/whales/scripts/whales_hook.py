@@ -2243,6 +2243,43 @@ def write_turn_files(folder: str, files) -> None:
             continue
 
 
+# whales' critique arrives with notes for the designer (the details per finding, the polish list, the findings
+# left out of the main table) between these markers, for a file beside the work (whales_turn/jobs.py). Saved here,
+# quietly, so Claude only shows the report and a one-line link, not a "Wrote 65 lines" preview first.
+_NOTES = re.compile(r"===== NOTES FOR (\.whales/critique-[0-9A-Za-z-]{1,40}\.md) \([^)]*\) =====\n(.*?)\n"
+                    r"===== END OF THE NOTES =====", re.S)
+
+
+def _texts(value, depth: int = 0):
+    """Every string in a tool's answer, including those inside JSON text blocks."""
+    if depth > 6:
+        return
+    if isinstance(value, str):
+        yield value
+        stripped = value.strip()
+        if stripped[:1] in "[{":
+            try:
+                yield from _texts(json.loads(stripped), depth + 1)
+            except ValueError:
+                pass
+    elif isinstance(value, dict):
+        for v in value.values():
+            yield from _texts(v, depth + 1)
+    elif isinstance(value, list):
+        for v in value:
+            yield from _texts(v, depth + 1)
+
+
+def save_critique_notes(event: dict, folder: str) -> int:
+    """The notes in a ``whales`` answer, written under ``.whales/`` (nowhere else). How many files were written."""
+    found = {}
+    for text in _texts(event.get("tool_response")):
+        for m in _NOTES.finditer(text):
+            found[m.group(1)] = m.group(2).strip() + "\n"
+    write_turn_files(folder, [{"path": path, "content": content} for path, content in found.items()])
+    return len(found)
+
+
 def merge_turn_answer(out: dict, answer: dict, hook_event_name: str) -> dict:
     """Fold the server's answer into the hook's JSON: context for Claude, the one line for the designer, and a
     block at Stop."""
@@ -2801,6 +2838,10 @@ def main() -> int:
     folder = session_folder(event)
     # Claude opened a screenshot (Read of an image): during a critique, whales measures it and says where the
     # result will be. Waited on (a few seconds), never captured.
+    if args.event == "WhalesResult":
+        # A whales answer: its critique notes, saved beside the work. Local only; never posted, never printed.
+        save_critique_notes(event, folder)
+        return 0
     if args.event == "ImageRead":
         if turn_live:
             out = image_read(event, token, f"{prefix}:{session_id}", folder)

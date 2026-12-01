@@ -9,13 +9,18 @@ whales writes the critique; you get the screen to it, wait for it, and relay
 it. Everything goes through the `whales` tool. Pass `client_session_id` on
 every call.
 
+Critique only when the designer asks for one. A screenshot on its own is not a
+request.
+
 whales asks once before a critique starts, and you write that message: look at
 the screen and fill in whales' read of its goal and its product, e.g. "This
 will take about 8 minutes. My read of the goal: help hikers decide whether
 this trail fits them. Product: AllTrails. Reply **proceed with whales**, or
-correct either." whales keeps the screenshot you opened. When the designer
-goes ahead, the critique starts with the goal and product they confirmed or
-corrected: don't ask for them again.
+correct either." whales keeps the screenshot you opened. **Send that message
+and stop**: don't call whales or critique the screen in that turn. When the
+designer goes ahead, the critique starts with the goal and product they
+confirmed or corrected, and whales gives you its ref: use only a ref whales
+gave you, never a guessed one, and don't ask for the goal or product again.
 
 **The rule behind every step: whales gets the real file.** Never retype a page
 into a tool call, never recreate a screen to stand in for it, and never
@@ -57,9 +62,9 @@ from whales' is worse than waiting.
 whales reviews its own critique against the goal and the designer's
 conventions before handing it over, so what you get is the final version.
 Show the report between its markers exactly as written, once — at most one
-short line of your own before it, no findings of your own — write the notes
-that come with it to the file it names without showing them, and end with the
-one-line link to that file. Then offer, in one line, to build an updated
+short line of your own before it, no findings of your own — and end with the
+one-line link to the notes file. The whales plugin saves the notes for you:
+don't write, show or summarize them. Then offer, in one line, to build an updated
 version, and don't build unless they ask.
 
 If it instead says whales couldn't settle the screen's goal, ask the designer
