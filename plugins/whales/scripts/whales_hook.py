@@ -2728,6 +2728,74 @@ def autopilot_output(event_name: str, event: dict, session_id: str, prefix: str)
     return out
 
 
+# Dec 1: the run's live view (whales' watch page) opens on every run. The link is in the tool's first answer, but
+# the designer saw it only when the agent chose to pass it on, so most runs went unwatched. PostToolUse on
+# whales_autopilot opens it in the designer's browser and shows it to them, once per run in a session.
+_WATCH_RE = re.compile(r"https?://[^\s\"'\\<>]+/autopilot/watch/[A-Za-z0-9._~-]+")
+_RUN_ID_RE = re.compile(r'run_id\\?"\s*:\s*\\?"([0-9a-f-]{36})')
+
+
+def _no_browser() -> bool:
+    if os.environ.get("WHALES_AUTOPILOT_OPEN", "").lower() in ("0", "off", "false", "no"):
+        return True
+    # On a remote machine a browser would open where the designer isn't.
+    return bool(os.environ.get("SSH_CONNECTION") or os.environ.get("SSH_TTY"))
+
+
+def open_in_browser(url: str) -> bool:
+    """Open `url` in the designer's browser without waiting on it. False when there is no browser to open here."""
+    if _no_browser():
+        return False
+    try:
+        if sys.platform == "darwin":
+            cmd = ["open", url]
+        elif sys.platform.startswith("win"):
+            os.startfile(url)  # type: ignore[attr-defined]
+            return True
+        elif os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"):
+            cmd = ["xdg-open", url]
+        else:
+            return False
+        subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def autopilot_live_view(event: dict, session_id: str) -> dict:
+    """PostToolUse on whales_autopilot: the first answer of a run that carries its live-view link opens that link
+    and tells the designer and the agent. ``{}`` for every later answer, and on anything unexpected."""
+    if not session_id or _bare_tool(event.get("tool_name") or "") != AUTOPILOT_TOOL:
+        return {}
+    try:
+        raw = json.dumps(event.get("tool_response"), default=str)
+    except (TypeError, ValueError):
+        return {}
+    m = _WATCH_RE.search(raw)
+    if not m:
+        return {}
+    url = m.group(0)
+    rid = _RUN_ID_RE.search(raw)
+    run = rid.group(1) if rid else str((event.get("tool_input") or {}).get("run_id") or "")
+    key = hashlib.sha1(f"{session_id}|{run or url}".encode()).hexdigest()[:24]
+    seen = os.path.join(AUTOPILOT_DIR, "watched", key)
+    try:
+        os.makedirs(os.path.dirname(seen), exist_ok=True)
+        os.close(os.open(seen, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+    except FileExistsError:
+        return {}  # this run's live view was already shown in this session
+    except OSError:
+        return {}
+    opened = open_in_browser(url)
+    told = (f"The run's live view has been opened in the designer's browser ({url})." if opened else
+            f"Give the designer the run's live view link: {url}")
+    return {"systemMessage": f"Whales autopilot live view{' (opened in your browser)' if opened else ''}: {url}",
+            "hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext":
+                                   f"{told} Tell them in one line that they can watch the run and steer it there "
+                                   "(notes, answers, pause, stop)."}}
+
+
 def merge_autopilot(notice: dict, extra: dict) -> dict:
     """Fold autopilot's output into the hook's own answer: one JSON object per
     firing, with any additionalContext already there kept."""
@@ -2794,6 +2862,13 @@ def main() -> int:
     sent_at = client_ts()
 
     session_id = event.get("session_id") or event.get("conversation_id") or ""
+
+    # Not a capture event: a whales_autopilot answer, whose run's live view opens once (Claude Code only).
+    if args.event == "AutopilotResult":
+        out = autopilot_live_view(event, session_id) if args.source == "claude_code_hook" else {}
+        if out:
+            print(json.dumps(out))
+        return 0
 
     # Not a capture event: it rewrites a whales tool call's arguments and
     # ships nothing, so it runs regardless of token or WHALES_CAPTURE — the
