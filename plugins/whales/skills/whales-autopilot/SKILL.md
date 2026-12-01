@@ -25,7 +25,8 @@ never decide for it whether a version is kept.
    ```
    Its `source_ids` are the run's `source_ids`.
 3. Make sure `.whales/` is ignored without touching tracked files: add a `.whales/` line to `.git/info/exclude` if it is not there.
-4. Call `whales_autopilot` with `action=start`, `mode=repo`, the designer's brief (`core` at least: their words), `source_ids` and `codebase_summary`.
+4. Call `whales_autopilot` with `action=start`, `mode=repo`, the designer's brief (`core` at least: their words), `source_ids` and `codebase_summary`. Set `brief.canvas` to the screen the brief designs for (e.g. "a 1440px-wide desktop screen (1440x900)"); left out, whales reads it from the brief and today's screens.
+5. The plugin opens the run's live view in the designer's browser on the first answer. Tell them in one line that they can watch and steer the run there.
 
 ## Every response
 
@@ -45,20 +46,22 @@ Follow `message` when it says more. The designer can steer any time: their note 
 ## Carry out a build Instruction (`kind: build`)
 
 1. **Branch.** `git checkout <branch>` (create it from `base_commit`, or the current HEAD, if missing). If `reset_to` is set: `git reset --hard <reset_to>` before anything else — the last version was not kept.
-2. **Build** what `task` says, using `context` (read every item), `images` (open each url; they expire, fetch them now), `reuse` (use these components and files, don't re-create them) and `step_note` (the designer's instruction for this step; it wins over your own taste). Produce one screen state per item in `frames`, in order.
-3. **Where:**
+2. **Context.** Save every `context` item that has `text` to `.whales/autopilot/<run name>/context/<key>.md`. An item marked `unchanged` comes without text: it is word for word what an earlier build sent, so read `context/<key>.md`. If a saved file is missing, call `action=next` with only `run_id`: it returns this instruction in full.
+3. **Build** what `task` says, using `context` (read every item), `images` (open each url; they expire, fetch them now), `reuse` (use these components and files, don't re-create them) and `step_note` (the designer's instruction for this step; it wins over your own taste). Produce one screen state per item in `frames`, in order.
+4. **Where:**
    - `where: repo` — edit the codebase. Commit only the files you changed, message `autopilot <version>: <move>` (e.g. `autopilot v3: refine`). Note the commit sha and changed files.
    - `where: scratch` (wireframes) — write ONE throwaway HTML file at `.whales/autopilot/<run name>/<version>.html` (never a tracked file, never commit it). Put every frame inside one `<div id="window">`, side by side, labelled with its frame name. No commit.
-4. **Shoot.** Write `scripts.lint_js` and `scripts.conv_js` to files under `.whales/autopilot/<run name>/`, then:
+5. **Shoot.** Pass `scripts.lint_js_url` and `scripts.conv_js_url` exactly as given (the helper fetches them):
    ```bash
    # repo: one frame per item in `frames`, each at the route/state that shows it
    python3 autopilot_shoot.py --url <app_url> --frames '[{"name":"<frame>","url_or_path":"<route>","selector":"<optional>"}, ...]' \
-     --viewport <viewport WxH> --lint-js <lint file> --conv-js <conv file> [--walk if scripts.walk] --out .whales/autopilot/<run name>/<version>
+     --viewport <viewport WxH> --lint-js <scripts.lint_js_url> --conv-js <scripts.conv_js_url> [--walk if scripts.walk] --out .whales/autopilot/<run name>/<version>
    # scratch: the board
    python3 autopilot_shoot.py --url file://<abs path to version.html> --viewport <WxH> --lint-js ... --conv-js ... [--walk] --out ...
    ```
+   (A full instruction carries the code itself, `scripts.lint_js` / `scripts.conv_js`: write each to a file and pass the file.)
    Exit 2 means Playwright is missing: run the install command it prints, then shoot again. Any `upload_errors`: fix and re-run; never send a HostResult without screenshots.
-5. **Send back** with `action=next`, `run_id`, and `result` = HostResult, exactly as `send_back` says — never drop a field it names:
+6. **Send back** with `action=next`, `run_id`, and `result` = HostResult, exactly as `send_back` says — never drop a field it names:
    `{instruction_id, source_ids (frame order), measurements: {lint, conv, walk}, commit_sha, changed_files, note, html}`.
    `html` is the scratch file's full text (wireframes only). `note` is one plain line on anything you could not build as asked — not a judgement of quality.
 

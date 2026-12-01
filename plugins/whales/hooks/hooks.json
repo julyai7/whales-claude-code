@@ -53,6 +53,17 @@
     ],
     "PostToolUse": [
       {
+        "matcher": "^mcp__.+__whales_autopilot$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "${CLAUDE_PLUGIN_ROOT}/scripts/whales_hook.py",
+            "args": ["--event", "AutopilotResult"],
+            "timeout": 10
+          }
+        ]
+      },
+      {
         "matcher": "Write|Edit|MultiEdit|NotebookEdit",
         "hooks": [
           {
