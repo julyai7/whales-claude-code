@@ -78,6 +78,24 @@ checkout for one session with `claude --plugin-dir ./plugins/whales`.
 
 `touch ~/.whales/auto_update_off` stops it on a developer's machine.
 
+### Release checklist
+
+Every version bump, in the release PR:
+
+1. Bump the version in all three places: `plugins/whales/.claude-plugin/plugin.json`,
+   `.claude-plugin/marketplace.json`, and the `X-Whales-Plugin-Version` header in
+   `plugins/whales/.mcp.json` (`tests/test_versions.py` checks they agree).
+2. **Add the release notes.** Open a julyai7/whales_test PR that adds
+   `backend/release_notes/plugin/<version>.md` (format and rules in that
+   folder's `README.md`): a **Designers** section in plain words, and an
+   **Internal** section with the how and why, flags, internal-only work and
+   the backend/gateway PRs it shipped with. Link it from the release PR and
+   merge it with or before the release. The notes show in the web app at
+   `/plugin/whats-new` (designer notes for everyone; internal notes for
+   @gojuly.ai only). A version that is published and then reverted still
+   gets a file, with `status: withdrawn`.
+3. The backend and gateway changes the release depends on are deployed to prod.
+
 ## Why hooks and not just an MCP server
 
 An MCP server can only see its own tool calls. A design the agent writes
