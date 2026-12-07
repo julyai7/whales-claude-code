@@ -26,7 +26,7 @@ never decide for it whether a version is kept.
    Its `source_ids` are the run's `source_ids`.
 3. Make sure `.whales/` is ignored without touching tracked files: add a `.whales/` line to `.git/info/exclude` if it is not there.
 4. Call `whales_autopilot` with `action=start`, `mode=repo`, the designer's brief (`core` at least: their words), `source_ids` and `codebase_summary`. Set `brief.canvas` to the screen the brief designs for (e.g. "a 1440px-wide desktop screen (1440x900)"); left out, whales reads it from the brief and today's screens.
-5. The plugin opens the run's live view in the designer's browser on the first answer. Tell them in one line that they can watch and steer the run there.
+5. The run's live view opens on the first answer: in the side panel in the Claude desktop app (the hook tells you to open it with the built-in browser; do it), in the designer's browser elsewhere. Tell them in one line that they can watch and steer the run there, and that /whales:live-view reopens it or moves it to their browser.
 
 ## Every response
 

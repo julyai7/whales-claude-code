@@ -270,11 +270,14 @@ def _answer(run=RUN, url=WATCH, encoded=False):
 
 class TestLiveView:
     @pytest.fixture
-    def opened(self, gw, monkeypatch):
+    def opened(self, gw, monkeypatch, tmp_path):
         urls = []
         monkeypatch.delenv("SSH_CONNECTION", raising=False)
         monkeypatch.delenv("SSH_TTY", raising=False)
         monkeypatch.delenv("WHALES_AUTOPILOT_OPEN", raising=False)
+        monkeypatch.delenv("WHALES_LIVE_VIEW", raising=False)
+        monkeypatch.delenv("CLAUDE_CODE_ENTRYPOINT", raising=False)
+        monkeypatch.setattr(wh, "LIVE_PREF", str(tmp_path / "live_view"))
         monkeypatch.setattr(wh.sys, "platform", "darwin")
         monkeypatch.setattr(wh.subprocess, "Popen", lambda cmd, **k: urls.append(cmd))
         return urls
@@ -313,6 +316,53 @@ class TestLiveView:
         assert wh.autopilot_live_view(other, "s1") == {}
         steer = {**_answer(), "tool_response": {"ok": True, "run_id": RUN, "status": "paused"}}
         assert wh.autopilot_live_view(steer, "s1") == {} and opened == []
+
+    def test_in_the_desktop_app_it_opens_in_the_side_panel(self, opened, monkeypatch):
+        monkeypatch.setenv("CLAUDE_CODE_ENTRYPOINT", "claude-desktop")
+        out = wh.autopilot_live_view(_answer(), "s1")
+        ctx = out["hookSpecificOutput"]["additionalContext"]
+        assert opened == [] and "side panel" in out["systemMessage"] and WATCH in out["systemMessage"]
+        assert wh.PANEL_TOOL in ctx and WATCH in ctx and "open it in my browser" in ctx
+
+    def test_the_designer_can_choose_the_browser_in_the_desktop_app(self, opened, monkeypatch):
+        monkeypatch.setenv("CLAUDE_CODE_ENTRYPOINT", "claude-desktop")
+        monkeypatch.setenv("WHALES_LIVE_VIEW", "browser")
+        wh.autopilot_live_view(_answer(), "s1")
+        assert opened == [["open", WATCH]]
+
+    def test_the_side_panel_falls_back_to_the_browser_outside_the_app(self, opened, monkeypatch):
+        monkeypatch.setenv("WHALES_LIVE_VIEW", "panel")
+        assert wh.live_view_mode() == "browser"
+
+    def test_asking_reopens_it_where_they_say(self, opened, monkeypatch):
+        monkeypatch.setenv("CLAUDE_CODE_ENTRYPOINT", "claude-desktop")
+        ask = lambda p: wh.live_view_prompt({"prompt": p}, "s1")
+        assert ask("open the live view") == {}, "no run in this session yet"
+        wh.autopilot_live_view(_answer(), "s1")
+        out = ask("can you open the live view again?")
+        assert out["hookSpecificOutput"]["hookEventName"] == "UserPromptSubmit" and wh.PANEL_TOOL in str(out)
+        out = ask("put the live view in my browser")
+        assert opened == [["open", WATCH]] and "opened in your browser" in out["systemMessage"]
+        assert ask("the live view looks a bit dense") == {}, "talking about it isn't asking for it"
+        assert wh.live_view_mode() == "panel", "a one-off move doesn't change the default"
+
+    def test_always_in_my_browser_is_remembered(self, opened, monkeypatch):
+        monkeypatch.setenv("CLAUDE_CODE_ENTRYPOINT", "claude-desktop")
+        wh.autopilot_live_view(_answer(), "s1")
+        wh.live_view_prompt({"prompt": "always open the live view in my browser"}, "s1")
+        assert wh.live_view_mode() == "browser"
+
+    def test_the_command_opens_the_latest_run(self, opened, monkeypatch, capsys):
+        wh.autopilot_live_view(_answer(), "s1")
+        opened.clear()
+        monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "another")
+        assert wh.live_view_cli("auto", False) == 0
+        got = json.loads(capsys.readouterr().out)
+        assert got["url"] == WATCH and got["mode"] == "browser" and got["opened"] and opened == [["open", WATCH]]
+        monkeypatch.setenv("CLAUDE_CODE_ENTRYPOINT", "claude-desktop")
+        wh.live_view_cli("panel", True)
+        got = json.loads(capsys.readouterr().out)
+        assert got["mode"] == "panel" and got["saved"] and wh.PANEL_TOOL in got["next"]
 
     def test_through_main(self, opened, monkeypatch, capsys):
         monkeypatch.setattr(sys, "argv", ["whales_hook.py", "--event", "AutopilotResult"])
