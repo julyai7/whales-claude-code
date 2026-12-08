@@ -660,3 +660,117 @@ def test_a_panel_press_reports_whether_the_screen_changed(tmp_path):
     assert live["panel"] == {"pressed": "Add one", "changed": True}
     assert dead["panel"] == {"pressed": "Nothing", "changed": False}
     assert missing["panel"]["changed"] is False and "Refund" in missing["panel"]["error"]
+
+
+# --- wake the agent when the run moves while it is idle (Dec 8) -------------------------------------------------
+
+def _check(status, run="r1", questions=(), message=""):
+    return {"run_id": run, "status": status, "waiting_host": status == "waiting_host",
+            "waiting_person": status == "waiting_person",
+            "questions": [{"question": q} for q in questions], "message": message}
+
+
+class TestWakeOnSteer:
+    @pytest.fixture
+    def watch(self, gw, monkeypatch):
+        """Runs autopilot_wake against a scripted sequence of /hooks/autopilot answers (None: unreachable), on a
+        clock that moves only when the watch sleeps."""
+        import time as real_time
+        from types import SimpleNamespace
+
+        clock = [0.0]
+        monkeypatch.setattr(wh, "time", SimpleNamespace(
+            time=real_time.time, monotonic=lambda: clock[0], sleep=lambda s: clock.__setitem__(0, clock[0] + s)))
+
+        def run(answers, total_s=1000.0, on_call=None):
+            answers = list(answers)
+            calls = []
+
+            def check(url, token, key):
+                calls.append(key)
+                if on_call:
+                    on_call(len(calls))
+                return answers.pop(0) if answers else answers_end
+            answers_end = answers[-1] if answers else None
+            monkeypatch.setattr(wh, "autopilot_check", check)
+            code = wh.autopilot_wake("tok", "cc:s1", "s1", total_s=total_s, poll_s=1.0)
+            return code, calls
+        return run
+
+    def test_an_answer_from_the_live_view_wakes_the_agent_for_the_next_move(self, watch, capsys):
+        code, calls = watch([_check("waiting_person", questions=["Who approves?"]), _check("running"),
+                             _check("waiting_host", message="Build hifi (v2) ...")])
+        err = capsys.readouterr().err
+        assert code == 2 and len(calls) == 3
+        assert "action=next" in err and "r1" in err and "live view" in err
+        assert not Path(wh._wake_path("s1")).exists(), "the watch ends when it wakes"
+
+    def test_a_move_the_agent_already_declined_doesnt_wake_it_again(self, watch, capsys):
+        same = _check("waiting_host", message="Build hifi (v2), instruction i1")
+        code, calls = watch([same] * 5, total_s=4.5)
+        assert code == 0 and len(calls) == 5 and capsys.readouterr().err == ""
+
+    def test_a_new_instruction_does_wake_it(self, watch, capsys):
+        code, _ = watch([_check("waiting_host", message="instruction i1"), _check("waiting_host", message="i2")])
+        assert code == 2 and "action=next" in capsys.readouterr().err
+
+    def test_new_questions_wake_it_to_ask_them(self, watch, capsys):
+        code, _ = watch([_check("running"), _check("waiting_person", questions=["Who approves?", "Which plan?"])])
+        err = capsys.readouterr().err
+        assert code == 2 and "- Who approves?" in err and "- Which plan?" in err and "steer kind=answer" in err
+
+    def test_resuming_to_the_end_wakes_it_to_show_the_result(self, watch, capsys):
+        done = _check("done", message="The run is done; the best version is v3. Show the designer the result.")
+        code, _ = watch([_check("paused"), _check("running"), done])
+        assert code == 2 and "best version is v3" in capsys.readouterr().err
+
+    def test_a_run_the_designer_stopped_ends_the_watch_quietly(self, watch, capsys):
+        code, calls = watch([_check("running"), _check("stopped")])
+        assert code == 0 and len(calls) == 2 and capsys.readouterr().err == ""
+
+    def test_an_unreachable_first_check_doesnt_count_as_news(self, watch, capsys):
+        code, calls = watch([None, _check("waiting_host", message="i1"), _check("waiting_host", message="i1")],
+                            total_s=2.5)
+        assert code == 0 and capsys.readouterr().err == ""
+
+    def test_whales_staying_down_ends_the_watch(self, watch):
+        code, calls = watch([None] * 20)
+        assert code == 0 and len(calls) == wh._AUTOPILOT_WAKE_MAX_FAILURES
+
+    def test_a_newer_watch_takes_over(self, watch, capsys):
+        def newer(n):
+            if n == 2:
+                wh._write_json(wh._wake_path("s1"), {"claim": "another-stop"})
+        code, calls = watch([_check("running"), _check("running"), _check("waiting_host", message="i1")],
+                            on_call=newer)
+        assert code == 0 and len(calls) == 2 and capsys.readouterr().err == ""
+
+    def test_the_agent_acting_or_the_designer_typing_ends_the_watch(self, gw):
+        _mark()
+        wh._write_json(wh._wake_path("s1"), {"claim": "c"})
+        wh.note_autopilot_call({"session_id": "s1", "tool_name": "mcp__whales__whales_autopilot"})
+        assert not Path(wh._wake_path("s1")).exists()
+        wh._write_json(wh._wake_path("s1"), {"claim": "c"})
+        gw.answer = _check("running")
+        wh.autopilot_output("UserPromptSubmit", {"session_id": "s1"}, "s1", "cc")
+        assert not Path(wh._wake_path("s1")).exists()
+
+    def test_stopwake_watches_the_run_only_in_an_autopilot_session(self, gw, monkeypatch):
+        seen = []
+        monkeypatch.setattr(wh, "autopilot_wake", lambda token, key, sid, **k: (seen.append((token, key, sid)), 2)[1])
+        monkeypatch.setattr(wh, "stop_wake", lambda *a, **k: 0)
+        monkeypatch.setattr(wh, "check_for_update", lambda *a, **k: None)
+
+        def stopwake(session):
+            monkeypatch.setattr(sys, "argv", ["whales_hook.py", "--event", "StopWake"])
+            monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"session_id": session, "cwd": "/tmp"})))
+            return wh.main()
+        assert stopwake("s1") == 0 and seen == [], "no autopilot run in this session: the usual wake-up"
+        _mark("s1")
+        assert stopwake("s1") == 2 and seen == [("tok", "cc:s1", "s1")]
+
+
+def test_hooks_json_gives_the_wake_up_time_for_a_whole_run():
+    hooks = json.loads((PLUGIN / "hooks" / "hooks.json").read_text())["hooks"]
+    wake = [h for entry in hooks["Stop"] for h in entry["hooks"] if h["args"] == ["--event", "StopWake"]][0]
+    assert wake["asyncRewake"] is True and wake["timeout"] > wh.AUTOPILOT_WAKE_S > wh.WAKE_TOTAL_S
