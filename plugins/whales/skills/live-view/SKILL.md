@@ -17,11 +17,16 @@ everywhere else. This skill opens it again, or somewhere else.
    python3 "<skill base directory>/../../scripts/whales_hook.py" --live-view <panel|browser|off|auto> [--remember]
    ```
 
-   It prints `{mode, url, opened, saved, next}`.
+   It prints `{mode, url, run_id, this_session, opened, saved, next}`, and `overridden_by` when an environment
+   setting outranks the saved choice.
 3. Finish it by `mode`:
-   - `panel`: call `mcp__Claude_Browser__preview_start` with `url` (load it with ToolSearch if it's deferred). If
-     that tool isn't in this session, give the designer the link.
+   - `panel`: call the built-in browser's `preview_start` with `url`: `mcp__Claude_Browser__preview_start`, or the
+     same tool with a `mcp__remote-devices__` prefix, whichever this session has (load it with ToolSearch if it's
+     deferred). If neither is here, give the designer the link: the plugin opens it in their browser when this turn
+     ends.
    - `browser`: `opened` true means it's open in their browser; otherwise give them the link.
    - `off`: give them the link only.
    - no `url`: say no autopilot run has opened a live view yet; it opens when they start one.
-4. Tell them in one line where it opened, and, if `saved`, that later runs open there too.
+4. Tell them in one line where it opened, and, if `saved`, that later runs open there too. If `this_session` is
+   false, say it's the latest run on this computer, which may be from another session. If `overridden_by` is set,
+   say that setting decides where later runs open until they remove it.

@@ -64,6 +64,17 @@
         ]
       },
       {
+        "matcher": "^mcp__(.+__)?Claude_Browser__preview_start$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "${CLAUDE_PLUGIN_ROOT}/scripts/whales_hook.py",
+            "args": ["--event", "PanelOpened"],
+            "timeout": 5
+          }
+        ]
+      },
+      {
         "matcher": "Write|Edit|MultiEdit|NotebookEdit",
         "hooks": [
           {

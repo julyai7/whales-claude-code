@@ -255,6 +255,17 @@ def test_hooks_json_sends_the_tools_answers_to_the_live_view_hook():
     assert not re.search(mine[0]["matcher"], "mcp__whales__universal_critique")
 
 
+def test_hooks_json_tells_the_hook_when_the_side_panel_opens():
+    import re
+
+    post = json.loads((PLUGIN / "hooks" / "hooks.json").read_text())["hooks"]["PostToolUse"]
+    mine = [h for h in post if any(c.get("args") == ["--event", "PanelOpened"] for c in h["hooks"])]
+    assert len(mine) == 1
+    for name in ("mcp__Claude_Browser__preview_start", "mcp__remote-devices__Claude_Browser__preview_start"):
+        assert re.search(mine[0]["matcher"], name), name
+    assert not re.search(mine[0]["matcher"], "mcp__Claude_Browser__navigate")
+
+
 # --- the live view opens on every run (Dec 1) --------------------------------
 
 RUN = "0b6f8f3e-4a2d-4c1e-9a77-1f2e3d4c5b6a"
@@ -321,8 +332,9 @@ class TestLiveView:
         monkeypatch.setenv("CLAUDE_CODE_ENTRYPOINT", "claude-desktop")
         out = wh.autopilot_live_view(_answer(), "s1")
         ctx = out["hookSpecificOutput"]["additionalContext"]
-        assert opened == [] and "side panel" in out["systemMessage"] and WATCH in out["systemMessage"]
-        assert wh.PANEL_TOOL in ctx and WATCH in ctx and "open it in my browser" in ctx
+        assert opened == [] and WATCH in out["systemMessage"]
+        assert "side panel" not in out["systemMessage"], "it doesn't say where it opened before it has"
+        assert wh.PANEL_TOOL in ctx and "remote-devices__" in ctx and WATCH in ctx and "open it in my browser" in ctx
 
     def test_the_designer_can_choose_the_browser_in_the_desktop_app(self, opened, monkeypatch):
         monkeypatch.setenv("CLAUDE_CODE_ENTRYPOINT", "claude-desktop")
@@ -363,6 +375,131 @@ class TestLiveView:
         wh.live_view_cli("panel", True)
         got = json.loads(capsys.readouterr().out)
         assert got["mode"] == "panel" and got["saved"] and wh.PANEL_TOOL in got["next"]
+
+    # --- PR #40 review fixes (Dec 8) ---------------------------------------------------------------------------
+
+    def test_talking_about_it_or_saying_no_is_not_asking(self, opened, monkeypatch):
+        monkeypatch.setenv("CLAUDE_CODE_ENTRYPOINT", "claude-desktop")
+        wh.autopilot_live_view(_answer(), "s1")
+        ask = lambda p: wh.live_view_prompt({"prompt": p}, "s1")
+        for prompt in ("I can't see my note in the live view", "live view 看起来有点乱",
+                       "never open the live view in my browser by default",
+                       "don't open the live view in my browser, keep it in the panel",
+                       "why doesn't the live view open?"):
+            assert ask(prompt) == {}, prompt
+        assert opened == [] and wh.live_view_mode() == "panel", "nothing opened, nothing saved"
+
+    def test_imperatives_in_either_language_are_asks(self):
+        req = wh.live_view_request
+        assert req("open the live view in my browser") == (True, "browser", False)
+        assert req("reopen the live view") == (True, "", False)
+        assert req("把 live view 放到侧边栏") == (True, "panel", False)
+        assert req("live view 放到浏览器，以后都这样") == (True, "browser", True)
+        assert req("always show the live view in the side panel") == (True, "panel", True)
+
+    def test_a_reopen_keeps_the_update_notice(self):
+        notice = {"systemMessage": "whales 0.8.4 is installed: /reload-plugins"}
+        live = {"systemMessage": f"Whales autopilot live view: {WATCH}",
+                "hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": "open it"}}
+        out = wh.merge_autopilot(notice, live)
+        assert out["systemMessage"].splitlines() == [notice["systemMessage"], live["systemMessage"]]
+        assert out["hookSpecificOutput"]["additionalContext"] == "open it"
+
+    def test_the_old_off_switch_doesnt_stop_a_browser_they_asked_for(self, opened, monkeypatch, capsys):
+        monkeypatch.setenv("WHALES_AUTOPILOT_OPEN", "0")
+        wh.autopilot_live_view(_answer(), "s1")
+        assert opened == [], "a run still doesn't open it on its own"
+        out = wh.live_view_prompt({"prompt": "put the live view in my browser"}, "s1")
+        assert opened == [["open", WATCH]] and "opened in your browser" in out["systemMessage"]
+        monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "s1")
+        wh.live_view_cli("browser", False)
+        assert json.loads(capsys.readouterr().out)["opened"] and len(opened) == 2
+        monkeypatch.setenv("SSH_CONNECTION", "1.2.3.4 22 5.6.7.8 22")
+        assert wh.open_in_browser(WATCH, asked=True) is False, "over SSH never"
+
+    def test_a_saved_choice_an_env_setting_outranks_says_so(self, opened, monkeypatch, capsys):
+        monkeypatch.setenv("CLAUDE_CODE_ENTRYPOINT", "claude-desktop")
+        monkeypatch.setenv("WHALES_LIVE_VIEW", "panel")
+        wh.autopilot_live_view(_answer(), "s1")
+        wh.live_view_cli("browser", True)
+        got = json.loads(capsys.readouterr().out)
+        assert got["saved"] and got["overridden_by"] == "WHALES_LIVE_VIEW" and wh.live_view_mode() == "panel"
+        out = wh.live_view_prompt({"prompt": "always open the live view in my browser"}, "s1")
+        assert "WHALES_LIVE_VIEW" in out["hookSpecificOutput"]["additionalContext"]
+        monkeypatch.delenv("WHALES_LIVE_VIEW")
+        wh.live_view_cli("browser", True)
+        assert "overridden_by" not in json.loads(capsys.readouterr().out)
+
+    def test_the_command_says_when_the_run_is_from_another_session(self, opened, monkeypatch, capsys):
+        wh.autopilot_live_view(_answer(), "s1")
+        monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "s1")
+        wh.live_view_cli("off", False)
+        assert json.loads(capsys.readouterr().out)["this_session"] is True
+        monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "another")
+        wh.live_view_cli("off", False)
+        assert json.loads(capsys.readouterr().out)["this_session"] is False
+
+    def test_the_desktop_entrypoints(self, monkeypatch):
+        for value, desktop in (("claude-desktop", True), ("claude-desktop-3p", True), ("local-agent", False),
+                               ("cli", False), ("", False)):
+            monkeypatch.setenv("CLAUDE_CODE_ENTRYPOINT", value)
+            assert wh.in_desktop_app() is desktop, value
+
+    # --- the side panel never depends on the agent alone ---------------------------------------------------------
+
+    @staticmethod
+    def _preview(url=WATCH, prefix="mcp__Claude_Browser__"):
+        return {"session_id": "s1", "tool_name": f"{prefix}preview_start", "tool_input": {"url": url}}
+
+    def test_the_agent_opening_the_panel_calls_off_the_browser(self, opened, monkeypatch):
+        monkeypatch.setenv("CLAUDE_CODE_ENTRYPOINT", "claude-desktop")
+        wh.autopilot_live_view(_answer(), "s1")
+        wh.panel_opened(self._preview())
+        assert wh.panel_fallback("s1") == {} and opened == []
+
+    def test_the_remote_devices_prefix_counts_too(self, opened, monkeypatch):
+        monkeypatch.setenv("CLAUDE_CODE_ENTRYPOINT", "claude-desktop")
+        wh.autopilot_live_view(_answer(), "s1")
+        wh.panel_opened(self._preview(prefix="mcp__remote-devices__Claude_Browser__"))
+        assert wh.panel_fallback("s1") == {} and opened == []
+
+    def test_another_page_in_the_panel_doesnt_count(self, opened, monkeypatch):
+        monkeypatch.setenv("CLAUDE_CODE_ENTRYPOINT", "claude-desktop")
+        wh.autopilot_live_view(_answer(), "s1")
+        wh.panel_opened(self._preview(url="http://localhost:5173/"))
+        out = wh.panel_fallback("s1")
+        assert opened == [["open", WATCH]] and "didn't open" in out["systemMessage"]
+
+    def test_if_the_agent_never_opens_it_the_next_answer_opens_the_browser_once(self, opened, monkeypatch):
+        monkeypatch.setenv("CLAUDE_CODE_ENTRYPOINT", "claude-desktop")
+        first = wh.autopilot_result(_answer(), "s1")
+        assert opened == [] and wh.PANEL_TOOL in first["hookSpecificOutput"]["additionalContext"]
+        later = wh.autopilot_result(_answer(), "s1")
+        assert opened == [["open", WATCH]] and "didn't open" in later["systemMessage"]
+        assert wh.autopilot_result(_answer(), "s1") == {} and len(opened) == 1, "once"
+
+    def test_the_end_of_the_turn_opens_the_browser_through_main(self, opened, monkeypatch, capsys):
+        monkeypatch.setenv("CLAUDE_CODE_ENTRYPOINT", "claude-desktop")
+        wh.autopilot_live_view(_answer(), "s1")
+        monkeypatch.setattr(wh, "autopilot_output", lambda *a, **k: {})
+        monkeypatch.setattr(wh, "restart_notice", lambda *a, **k: None)
+        monkeypatch.setattr(wh, "check_for_update", lambda *a, **k: None)
+        monkeypatch.setattr(wh, "turn_on", lambda: False)
+        monkeypatch.setattr(wh, "run_detached", lambda *a, **k: None)  # the capture send, not under test here
+        monkeypatch.setattr(sys, "argv", ["whales_hook.py", "--event", "Stop"])
+        monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"session_id": "s1", "cwd": "/tmp"})))
+        wh.main()
+        out = capsys.readouterr().out.strip().splitlines()
+        browsers = [c for c in opened if c and c[0] == "open"]  # Popen also runs the turn's git commands
+        assert browsers == [["open", WATCH]] and any("didn't open" in line for line in out)
+
+    def test_the_panel_opened_event_through_main(self, opened, monkeypatch, capsys):
+        monkeypatch.setenv("CLAUDE_CODE_ENTRYPOINT", "claude-desktop")
+        wh.autopilot_live_view(_answer(), "s1")
+        monkeypatch.setattr(sys, "argv", ["whales_hook.py", "--event", "PanelOpened"])
+        monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(self._preview())))
+        assert wh.main() == 0 and capsys.readouterr().out == ""
+        assert wh.panel_fallback("s1") == {} and opened == []
 
     def test_through_main(self, opened, monkeypatch, capsys):
         monkeypatch.setattr(sys, "argv", ["whales_hook.py", "--event", "AutopilotResult"])
