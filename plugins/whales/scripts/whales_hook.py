@@ -2735,16 +2735,22 @@ _WATCH_RE = re.compile(r"https?://[^\s\"'\\<>]+/autopilot/watch/[A-Za-z0-9._~-]+
 _RUN_ID_RE = re.compile(r'run_id\\?"\s*:\s*\\?"([0-9a-f-]{36})')
 
 
-def _no_browser() -> bool:
-    if os.environ.get("WHALES_AUTOPILOT_OPEN", "").lower() in ("0", "off", "false", "no"):
+def _legacy_off() -> bool:
+    return os.environ.get("WHALES_AUTOPILOT_OPEN", "").lower() in ("0", "off", "false", "no")
+
+
+def _no_browser(asked: bool = False) -> bool:
+    # WHALES_AUTOPILOT_OPEN=0 turns off opening on its own, not a browser the designer asked for by name.
+    if _legacy_off() and not asked:
         return True
     # On a remote machine a browser would open where the designer isn't.
     return bool(os.environ.get("SSH_CONNECTION") or os.environ.get("SSH_TTY"))
 
 
-def open_in_browser(url: str) -> bool:
-    """Open `url` in the designer's browser without waiting on it. False when there is no browser to open here."""
-    if _no_browser():
+def open_in_browser(url: str, asked: bool = False) -> bool:
+    """Open `url` in the designer's browser without waiting on it. False when there is no browser to open here.
+    `asked`: the designer chose the browser themselves, so WHALES_AUTOPILOT_OPEN=0 doesn't stop it."""
+    if _no_browser(asked):
         return False
     try:
         if sys.platform == "darwin":
@@ -2763,6 +2769,155 @@ def open_in_browser(url: str) -> bool:
         return False
 
 
+# Dec 8: where the live view opens. In the Claude desktop app it opens in the app's own side panel (its built-in
+# browser), beside the conversation; everywhere else in the designer's own browser. The designer can pick either,
+# or off, by saying so ("open the live view in my browser"), with /whales:live-view, or with WHALES_LIVE_VIEW.
+LIVE_MODES = ("panel", "browser", "off")
+LIVE_PREF = os.path.join(AUTOPILOT_DIR, "live_view")
+# The built-in browser's tool: mcp__Claude_Browser__preview_start in a desktop session, with a remote-devices__
+# prefix when a cloud session is linked to the computer. The agent uses whichever is present.
+PANEL_TOOL = "mcp__Claude_Browser__preview_start"
+_PANEL_TOOL_RE = re.compile(r"^mcp__(?:.+__)?Claude_Browser__preview_start$")
+# The desktop app starts Claude Code with CLAUDE_CODE_ENTRYPOINT set to one of these (read from the app's own
+# bundle, Dec 8); "local-agent" is Cowork, not a Claude Code session.
+DESKTOP_ENTRYPOINTS = ("claude-desktop", "claude-desktop-3p")
+
+
+def in_desktop_app() -> bool:
+    return os.environ.get("CLAUDE_CODE_ENTRYPOINT", "") in DESKTOP_ENTRYPOINTS
+
+
+def _env_live_mode() -> str:
+    """The environment setting that decides the mode over a saved choice, by name, or ""."""
+    if (os.environ.get("WHALES_LIVE_VIEW", "") or "").strip().lower() in LIVE_MODES:
+        return "WHALES_LIVE_VIEW"
+    return "WHALES_AUTOPILOT_OPEN" if _legacy_off() else ""
+
+
+def live_view_mode(override: str = "") -> str:
+    """panel, browser or off: the override, then WHALES_LIVE_VIEW, then the saved choice, then the default
+    (the side panel in the desktop app, the browser elsewhere). WHALES_AUTOPILOT_OPEN=0 still means off."""
+    for m in (override, os.environ.get("WHALES_LIVE_VIEW", ""), "off" if _legacy_off() else "", _read(LIVE_PREF)):
+        m = (m or "").strip().lower()
+        if m in LIVE_MODES:
+            return "browser" if m == "panel" and not in_desktop_app() else m
+    return "panel" if in_desktop_app() else "browser"
+
+
+def save_live_view_mode(mode: str) -> None:
+    if mode not in LIVE_MODES:
+        return
+    try:
+        os.makedirs(os.path.dirname(LIVE_PREF), exist_ok=True)
+        with open(LIVE_PREF, "w") as fh:
+            fh.write(mode + "\n")
+    except OSError:
+        pass
+
+
+def _last_live_path(session_id: str) -> str:
+    key = hashlib.sha1(session_id.encode()).hexdigest()[:24] if session_id else "any"
+    return os.path.join(AUTOPILOT_DIR, "watched", f"last-{key}.json")
+
+
+def remember_live_view(session_id: str, url: str, run: str) -> None:
+    for sid in (session_id, ""):
+        try:
+            _write_json(_last_live_path(sid), {"url": url, "run_id": run, "at": time.time()})
+        except Exception:  # noqa: BLE001 — remembering is a convenience, never a failure
+            pass
+
+
+def last_live_view(session_id: str = "", any_session: bool = False) -> dict:
+    """The live view last shown in this session ({url, run_id, this_session}), or {} — with any_session, the
+    latest on this machine when this session has none (this_session false: it may be another session's run)."""
+    for sid in ((session_id, "") if any_session else (session_id,)):
+        if not sid and not any_session:
+            continue
+        try:
+            with open(_last_live_path(sid)) as fh:
+                got = json.load(fh)
+            if isinstance(got, dict) and got.get("url"):
+                return {**got, "this_session": bool(sid)}
+        except (OSError, ValueError):
+            continue
+    return {}
+
+
+# Dec 8: a hook can't open the desktop app's side panel, only ask the agent to. So a side-panel request is
+# written down here; the agent's preview_start of that link crosses it off (PostToolUse); and if it is still
+# there at the agent's next whales_autopilot answer or at the end of the turn, the hook opens the designer's
+# browser itself. The live view never depends on the agent alone.
+def _panel_pending_path(session_id: str) -> str:
+    key = hashlib.sha1((session_id or "unknown").encode()).hexdigest()[:24]
+    return os.path.join(AUTOPILOT_DIR, "panel", f"{key}.json")
+
+
+def panel_requested(session_id: str, url: str) -> None:
+    try:
+        _write_json(_panel_pending_path(session_id), {"url": url, "at": time.time()})
+    except Exception:  # noqa: BLE001 — without the note the fallback just doesn't fire
+        pass
+
+
+def panel_opened(event: dict) -> None:
+    """PostToolUse on the built-in browser's preview_start: the agent opened a page in the side panel. When it is
+    the pending live view, it is done: nothing falls back to the browser."""
+    session_id = event.get("session_id") or ""
+    if not session_id or not _PANEL_TOOL_RE.match(event.get("tool_name") or ""):
+        return
+    path = _panel_pending_path(session_id)
+    pending = _read_json(path, {})
+    url = str((event.get("tool_input") or {}).get("url") or "")
+    if pending.get("url") and url.rstrip("/") == str(pending["url"]).rstrip("/"):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
+def panel_fallback(session_id: str) -> dict:
+    """The side panel was asked for and the agent never opened it: open the designer's browser instead, once.
+    ``{}`` when nothing is pending (one stat), or when there is no browser here."""
+    if not session_id:
+        return {}
+    path = _panel_pending_path(session_id)
+    if not os.path.isfile(path):
+        return {}
+    pending = _read_json(path, {})
+    try:
+        os.remove(path)
+    except OSError:
+        return {}
+    url = str(pending.get("url") or "")
+    if not url or not open_in_browser(url):
+        return {}
+    return {"systemMessage": f"Whales autopilot live view (the side panel didn't open, so it opened in your "
+                             f"browser): {url}"}
+
+
+def show_live_view(url: str, mode: str, event_name: str, session_id: str = "", asked: bool = False) -> dict:
+    """The hook answer that opens `url` the designer's chosen way: the browser is opened here; the side panel is
+    opened by the agent with the app's built-in browser, which a hook cannot reach (see panel_fallback).
+    `asked`: the designer chose this themselves (by prompt or command), not the default."""
+    steer = "Tell them in one line that they can watch the run and steer it there (notes, answers, pause, stop)."
+    if mode == "panel":
+        panel_requested(session_id, url)
+        told = (f"Open the run's live view in the side panel now: call the built-in browser's preview_start "
+                f"({PANEL_TOOL}, or the same tool with a remote-devices__ prefix, whichever this session has; load "
+                f"it with ToolSearch first if it is deferred) with url=\"{url}\". If no such tool is in this "
+                "session, don't try anything else: the plugin opens it in the designer's browser at the end of "
+                f"this turn. {steer} Mention once that they can say \"open it in my browser\" to move it.")
+        shown = f"Whales autopilot live view: {url}"
+    else:
+        opened = mode == "browser" and open_in_browser(url, asked=asked)
+        told = ((f"The run's live view has been opened in the designer's browser ({url})." if opened else
+                 f"Give the designer the run's live view link: {url}") + " " + steer)
+        shown = f"Whales autopilot live view{' (opened in your browser)' if opened else ''}: {url}"
+    return {"systemMessage": shown,
+            "hookSpecificOutput": {"hookEventName": event_name, "additionalContext": told}}
+
+
 def autopilot_live_view(event: dict, session_id: str) -> dict:
     """PostToolUse on whales_autopilot: the first answer of a run that carries its live-view link opens that link
     and tells the designer and the agent. ``{}`` for every later answer, and on anything unexpected."""
@@ -2778,6 +2933,7 @@ def autopilot_live_view(event: dict, session_id: str) -> dict:
     url = m.group(0)
     rid = _RUN_ID_RE.search(raw)
     run = rid.group(1) if rid else str((event.get("tool_input") or {}).get("run_id") or "")
+    remember_live_view(session_id, url, run)
     key = hashlib.sha1(f"{session_id}|{run or url}".encode()).hexdigest()[:24]
     seen = os.path.join(AUTOPILOT_DIR, "watched", key)
     try:
@@ -2787,13 +2943,91 @@ def autopilot_live_view(event: dict, session_id: str) -> dict:
         return {}  # this run's live view was already shown in this session
     except OSError:
         return {}
-    opened = open_in_browser(url)
-    told = (f"The run's live view has been opened in the designer's browser ({url})." if opened else
-            f"Give the designer the run's live view link: {url}")
-    return {"systemMessage": f"Whales autopilot live view{' (opened in your browser)' if opened else ''}: {url}",
-            "hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext":
-                                   f"{told} Tell them in one line that they can watch the run and steer it there "
-                                   "(notes, answers, pause, stop)."}}
+    return show_live_view(url, live_view_mode(), "PostToolUse", session_id)
+
+
+def autopilot_result(event: dict, session_id: str) -> dict:
+    """PostToolUse on whales_autopilot: a side panel asked for earlier and never opened falls back to the browser
+    (the agent has moved on to the run), then the first answer of a run opens its live view."""
+    fallback = panel_fallback(session_id)
+    return merge_autopilot(fallback, autopilot_live_view(event, session_id))
+
+
+# Asking for it: "open the live view", "show the live view in my browser", "把 live view 放到侧边栏". The verb has
+# to come first, a few words before the live view: "I can't see my note in the live view" and "live view 看起来有点乱"
+# talk about it, they don't ask for it.
+_LIVE_NAME = r"(?:live[\s-]*(?:view|pane|panel)|watch (?:page|the run)|实时(?:视图|面板)|直播)"
+_LIVE_ASK = re.compile(r"(?:\b(?:open|show|reopen|bring|pull|put|move)\b|打开|显示|放到|移到|把)[^.?!。？！\n]{0,30}?"
+                       + _LIVE_NAME + r"|" + _LIVE_NAME + r"\s*(?:放到|移到|打开|显示)", re.I)
+_LIVE_NOT = re.compile(r"\b(?:don'?t|do not|never|not|no longer|stop|won'?t|doesn'?t|isn'?t|can'?t|cannot)\b"
+                       r"|不|别|没", re.I)
+_LIVE_BROWSER = re.compile(r"\bbrowser\b|\bchrome\b|\bsafari\b|浏览器", re.I)
+_LIVE_PANEL = re.compile(r"side[\s-]*panel|\bpanel\b|\bpane\b|侧边|面板", re.I)
+_LIVE_ALWAYS = re.compile(r"\b(always|from now on|by default|every time|default)\b|以后|默认|每次", re.I)
+
+
+def live_view_request(prompt: str) -> tuple:
+    """(asked, mode or "", remember): whether this prompt asks to open the live view, where, and for good.
+    Any negation and it is not a request: "never open the live view in my browser by default" must not open the
+    browser or save it, and a misread no is worse than a missed yes (the designer can say it again)."""
+    text = prompt or ""
+    if not _LIVE_ASK.search(text) or _LIVE_NOT.search(text):
+        return (False, "", False)
+    mode = "browser" if _LIVE_BROWSER.search(text) else "panel" if _LIVE_PANEL.search(text) else ""
+    return (True, mode, bool(mode and _LIVE_ALWAYS.search(text)))
+
+
+def _saved_but_overridden(remember: bool) -> str:
+    """When a choice was just saved but an environment setting outranks it on every run: that setting's name."""
+    return _env_live_mode() if remember else ""
+
+
+def live_view_prompt(event: dict, session_id: str) -> dict:
+    """UserPromptSubmit: the designer asked to (re)open this session's live view, maybe somewhere else."""
+    if not session_id:
+        return {}
+    last = last_live_view(session_id)
+    if not last:
+        return {}  # no run in this session: talk about "the live view" is about something else
+    prompt = prompt_user_text(event.get("prompt")) or str(event.get("prompt") or "")
+    asked, mode, remember = live_view_request(prompt)
+    if not asked:
+        return {}
+    if remember:
+        save_live_view_mode(mode)
+    out = show_live_view(last["url"], live_view_mode(mode), "UserPromptSubmit", session_id, asked=bool(mode))
+    blocked = _saved_but_overridden(remember)
+    if blocked:
+        out["hookSpecificOutput"]["additionalContext"] += (
+            f" Their choice is saved, but {blocked} is set in their environment and decides where later runs open "
+            "until they remove it: tell them that in one line.")
+    return out
+
+
+def live_view_cli(mode: str, remember: bool) -> int:
+    """/whales:live-view: open the latest run's live view and print what happened, for the agent to finish."""
+    named = mode in LIVE_MODES
+    if remember and named:
+        save_live_view_mode(mode)
+    chosen = live_view_mode(mode if named else "")
+    session_id = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
+    last = last_live_view(session_id, any_session=True)
+    out = {"mode": chosen, "saved": bool(remember and named), "url": last.get("url", ""),
+           "run_id": last.get("run_id", ""), "this_session": bool(last.get("this_session")), "opened": False}
+    blocked = _saved_but_overridden(remember and named)
+    if blocked:
+        out["overridden_by"] = blocked
+    if out["url"] and chosen == "browser":
+        out["opened"] = open_in_browser(out["url"], asked=named)
+    if out["url"] and chosen == "panel":
+        panel_requested(session_id, out["url"])
+        out["next"] = ("Call the built-in browser's preview_start (mcp__Claude_Browser__preview_start, or with a "
+                       "remote-devices__ prefix) with this url to open it in the side panel. Without that tool, "
+                       "give the link: the plugin opens it in their browser at the end of this turn.")
+    if not out["url"]:
+        out["next"] = "No autopilot run has opened a live view on this machine yet."
+    print(json.dumps(out))
+    return 0
 
 
 def merge_autopilot(notice: dict, extra: dict) -> dict:
@@ -2808,6 +3042,9 @@ def merge_autopilot(notice: dict, extra: dict) -> dict:
             merged["additionalContext"] = "\n\n".join(
                 t for t in (merged.get("additionalContext"), value.get("additionalContext")) if t)
             notice[key] = merged
+        elif key == "systemMessage" and notice.get(key) and value:
+            # Both are for the designer (an update notice and the live view): show both, never drop one.
+            notice[key] = f"{notice[key]}\n{value}"
         else:
             notice[key] = value
     return notice
@@ -2834,12 +3071,19 @@ def main() -> int:
                         help="with --backfill: every project's sessions, not just this directory's")
     parser.add_argument("--from-start", action="store_true",
                         help="with --backfill: ignore stored offsets and re-ship from the beginning")
+    parser.add_argument("--live-view", nargs="?", const="auto", default=None,
+                        help="open the latest autopilot run's live view: panel, browser, off or auto, then exit")
+    parser.add_argument("--remember", action="store_true",
+                        help="with --live-view: keep that choice for every later run")
     parser.add_argument("--job", action="store_true",
                         help="run one detached job read from stdin (see run_detached), then exit")
     args = parser.parse_args()
 
     if args.job:
         return run_job()
+
+    if args.live_view is not None:
+        return live_view_cli(args.live_view.lower(), args.remember)
 
     if args.backfill:
         return backfill(args.since, args.from_start, all_projects=args.all_projects)
@@ -2865,9 +3109,16 @@ def main() -> int:
 
     # Not a capture event: a whales_autopilot answer, whose run's live view opens once (Claude Code only).
     if args.event == "AutopilotResult":
-        out = autopilot_live_view(event, session_id) if args.source == "claude_code_hook" else {}
+        out = autopilot_result(event, session_id) if args.source == "claude_code_hook" else {}
         if out:
             print(json.dumps(out))
+        return 0
+
+    # Not a capture event: the agent opened a page in the desktop app's side panel (the built-in browser's
+    # preview_start). When it is the live view the hook asked for, the browser fallback is called off.
+    if args.event == "PanelOpened":
+        if args.source == "claude_code_hook":
+            panel_opened(event)
         return 0
 
     # Not a capture event: it rewrites a whales tool call's arguments and
@@ -2978,6 +3229,17 @@ def main() -> int:
             write_turn_files(root or folder, answer.get("files"))
             merge_turn_answer(notice, answer, args.event)
         notice = merge_autopilot(notice, autopilot_output(args.event, event, session_id, prefix))
+        if args.event == "Stop":
+            try:
+                # The side panel was asked for this turn and the agent never opened it: the browser, now.
+                notice = merge_autopilot(notice, panel_fallback(session_id))
+            except Exception:  # noqa: BLE001 — never at the cost of the turn
+                pass
+        if args.event == "UserPromptSubmit":
+            try:
+                notice = merge_autopilot(notice, live_view_prompt(event, session_id))
+            except Exception:  # noqa: BLE001 — never at the cost of the turn
+                pass
         if notice:
             print(json.dumps(notice))
     if pool is not None:
