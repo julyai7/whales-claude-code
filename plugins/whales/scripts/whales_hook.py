@@ -2661,6 +2661,7 @@ def note_autopilot_call(event: dict) -> None:
         return
     path = _autopilot_marker(session_id)
     _write_json(path, {"run_id": _read_json(path, {}).get("run_id"), "blocks": 0})
+    autopilot_wake_release(session_id)  # the agent is acting on the run: no wake-up needed
 
 
 def autopilot_check(url: str, token: str, session_key: str):
@@ -2684,6 +2685,8 @@ def autopilot_output(event_name: str, event: dict, session_id: str, prefix: str)
     error, and the turn goes on as if autopilot were not there."""
     if event_name not in ("Stop", "UserPromptSubmit") or not session_id:
         return {}
+    if event_name == "UserPromptSubmit":
+        autopilot_wake_release(session_id)  # the designer is here: the turn hears about the run itself
     path = _autopilot_marker(session_id)
     if not os.path.isfile(path):
         return {}
@@ -2726,6 +2729,119 @@ def autopilot_output(event_name: str, event: dict, session_id: str, prefix: str)
                                       "additionalContext": "\n".join(lines)}}
     _write_json(path, {"run_id": run_id, "blocks": blocks})
     return out
+
+
+# Dec 8: wake the agent when the run moves while it is idle. The designer steers a run from its live view (answers a
+# question, resumes it) while the agent sits idle: whales takes it and the engine goes on, but nothing tells the
+# agent, so a run that then needs the host stalls until the designer types. The background Stop hook (StopWake,
+# asyncRewake: exit 2 wakes Claude even when the session is idle) watches the session's run through the same
+# /hooks/autopilot check as Stop, and wakes the agent when the run reaches a state that needs it and that it
+# hasn't seen. A run that was already waiting on the host when the agent stopped (it stopped despite the Stop
+# hook's blocks) doesn't wake it again: only a change does.
+#
+# One watcher per session: each StopWake claims the session's wake file and an older one exits when it isn't its
+# own any more. The agent calling whales_autopilot, or the designer sending a prompt, ends the watch: the agent
+# is active then and hears about the run the usual way.
+AUTOPILOT_WAKE_S = 2 * 3600       # runs take an hour or two; the hooks.json timeout for StopWake is a little longer
+_AUTOPILOT_WAKE_POLL_S = 15.0
+_AUTOPILOT_WAKE_MAX_FAILURES = 10  # consecutive failed checks (~2.5 minutes) before it stops watching
+_AUTOPILOT_WAKES_ON = ("waiting_host", "waiting_person", "done", "failed")
+
+
+def _wake_path(session_id: str) -> str:
+    return os.path.join(AUTOPILOT_DIR, "wake", os.path.basename(_autopilot_marker(session_id)))
+
+
+def autopilot_wake_release(session_id: str) -> None:
+    """End this session's watch, if any: the agent or the designer is active."""
+    if not session_id:
+        return
+    try:
+        os.remove(_wake_path(session_id))
+    except OSError:
+        pass
+
+
+def _wake_claim(session_id: str) -> str:
+    claim = f"{os.getpid()}-{time.time()}"
+    _write_json(_wake_path(session_id), {"claim": claim})
+    return claim
+
+
+def _wake_still_mine(session_id: str, claim: str) -> bool:
+    return _read_json(_wake_path(session_id), {}).get("claim") == claim
+
+
+def _run_seen(check: dict) -> tuple:
+    """What the agent would see of the run: its status, the open questions and the message (which names the
+    instruction waiting for the host). A change in any of them is news."""
+    questions = tuple(str(q.get("question") or "") for q in (check.get("questions") or []) if isinstance(q, dict))
+    return (check.get("status"), questions, check.get("message") or "")
+
+
+def autopilot_wake_text(check: dict) -> str:
+    """What the woken agent reads: what happened and what to do, in the run's own words."""
+    run_id = check.get("run_id") or ""
+    status = check.get("status")
+    head = (f"Whales autopilot run {run_id} moved while you were idle (the designer may have steered it from the "
+            "live view).")
+    if status == "waiting_host":
+        return (f"{head} It has a move waiting for you: call whales_autopilot with action=next and run_id {run_id} "
+                "(no result), and follow the whales-autopilot skill.")
+    if status == "waiting_person":
+        lines = [f"{head} It is waiting on the designer:"]
+        lines += [f"- {q['question']}" for q in (check.get("questions") or [])
+                  if isinstance(q, dict) and q.get("question")]
+        lines.append("Ask them here, in one short message (they can also answer in the live view). Send each "
+                     "answer with whales_autopilot steer kind=answer (the question, their words as text), then "
+                     f"call next with run_id {run_id}.")
+        return "\n".join(lines)
+    return f"{head} {check.get('message') or ''}".strip()
+
+
+def autopilot_wake(token: str, session_key: str, session_id: str, total_s: "float | None" = None,
+                   poll_s: float = _AUTOPILOT_WAKE_POLL_S) -> int:
+    """StopWake in a session running autopilot: watch the run; on news the agent must act on, print it and exit 2
+    (Claude Code wakes the agent with it). 0 when the run ends without needing the agent, when another watch or
+    the agent's own activity takes over, when whales stays unreachable, and when the wait runs out."""
+    if total_s is None:
+        try:
+            total_s = float(os.environ.get("WHALES_AUTOPILOT_WAKE_S") or AUTOPILOT_WAKE_S)
+        except ValueError:
+            total_s = AUTOPILOT_WAKE_S
+    claim = _wake_claim(session_id)
+    ends = time.monotonic() + total_s
+    seen = None
+    failures = 0
+    url = gateway_url()
+    while True:
+        if not _wake_still_mine(session_id, claim):
+            return 0
+        check = autopilot_check(url, token, session_key)
+        if check is None:
+            failures += 1
+            if failures >= _AUTOPILOT_WAKE_MAX_FAILURES:
+                autopilot_wake_release(session_id)
+                return 0
+        else:
+            failures = 0
+            now = _run_seen(check)
+            status = check.get("status")
+            if not check.get("run_id") or status == "stopped":
+                autopilot_wake_release(session_id)  # nothing left to watch; the designer stopped it themselves
+                return 0
+            if seen is not None and now != seen and status in _AUTOPILOT_WAKES_ON:
+                if not _wake_still_mine(session_id, claim):
+                    return 0
+                autopilot_wake_release(session_id)
+                sys.stderr.write(autopilot_wake_text(check) + "\n")
+                return 2
+            seen = now
+        if time.monotonic() + poll_s >= ends:
+            if _wake_still_mine(session_id, claim):
+                autopilot_wake_release(session_id)
+            return 0
+        time.sleep(poll_s)
 
 
 # Dec 1: the run's live view (whales' watch page) opens on every run. The link is in the tool's first answer, but
@@ -3176,6 +3292,10 @@ def main() -> int:
         return 0
     # The background Stop hook (asyncRewake): exit 2 wakes Claude with what finished; anything else is silent.
     if args.event == "StopWake":
+        if args.source == "claude_code_hook" and session_id and autopilot_running(session_id):
+            # The hook server stays out of an autopilot session, but the run itself can need the agent.
+            ap_token = _read(TOKEN_FILE)
+            return autopilot_wake(ap_token, f"{prefix}:{session_id}", session_id) if ap_token else 0
         return stop_wake(token, f"{prefix}:{session_id}", folder) if turn_live else 0
     turn_future = None
     pool = None

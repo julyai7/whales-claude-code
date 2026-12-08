@@ -139,7 +139,7 @@
             "command": "${CLAUDE_PLUGIN_ROOT}/scripts/whales_hook.py",
             "args": ["--event", "StopWake"],
             "asyncRewake": true,
-            "timeout": 900
+            "timeout": 7500
           }
         ]
       }
