@@ -3181,24 +3181,31 @@ def panel_fallback(session_id: str) -> dict:
                              f"browser): {url}"}
 
 
-def show_live_view(url: str, mode: str, event_name: str, session_id: str = "", asked: bool = False) -> dict:
+def show_live_view(url: str, mode: str, event_name: str, session_id: str = "", asked: bool = False,
+                   kind: str = "run") -> dict:
     """The hook answer that opens `url` the designer's chosen way: the browser is opened here; the side panel is
     opened by the agent with the app's built-in browser, which a hook cannot reach (see panel_fallback).
-    `asked`: the designer chose this themselves (by prompt or command), not the default."""
-    steer = "Tell them in one line that they can watch the run and steer it there (notes, answers, pause, stop)."
+    `asked`: the designer chose this themselves (by prompt or command), not the default. `kind`: "run", or
+    "consultation" (Dec 9: a consultation's live view is the same page and opens the same way; only the words differ)."""
+    consult = kind == "consultation"
+    what = "consultation" if consult else "run"
+    steer = ("Tell them in one line that they can watch the answer arrive there step by step, and ask a follow-up "
+             "there once it has answered." if consult else
+             "Tell them in one line that they can watch the run and steer it there (notes, answers, pause, stop).")
+    label = "Whales consultation live view" if consult else "Whales autopilot live view"
     if mode == "panel":
         panel_requested(session_id, url)
-        told = (f"Open the run's live view in the side panel now: call the built-in browser's preview_start "
+        told = (f"Open the {what}'s live view in the side panel now: call the built-in browser's preview_start "
                 f"({PANEL_TOOL}, or the same tool with a remote-devices__ prefix, whichever this session has; load "
                 f"it with ToolSearch first if it is deferred) with url=\"{url}\". If no such tool is in this "
                 "session, don't try anything else: the plugin opens it in the designer's browser at the end of "
                 f"this turn. {steer} Mention once that they can say \"open it in my browser\" to move it.")
-        shown = f"Whales autopilot live view: {url}"
+        shown = f"{label}: {url}"
     else:
         opened = mode == "browser" and open_in_browser(url, asked=asked)
-        told = ((f"The run's live view has been opened in the designer's browser ({url})." if opened else
-                 f"Give the designer the run's live view link: {url}") + " " + steer)
-        shown = f"Whales autopilot live view{' (opened in your browser)' if opened else ''}: {url}"
+        told = ((f"The {what}'s live view has been opened in the designer's browser ({url})." if opened else
+                 f"Give the designer the {what}'s live view link: {url}") + " " + steer)
+        shown = f"{label}{' (opened in your browser)' if opened else ''}: {url}"
     return {"systemMessage": shown,
             "hookSpecificOutput": {"hookEventName": event_name, "additionalContext": told}}
 
@@ -3217,18 +3224,91 @@ def autopilot_live_view(event: dict, session_id: str) -> dict:
         return {}
     url = m.group(0)
     rid = _RUN_ID_RE.search(raw)
-    run = rid.group(1) if rid else str((event.get("tool_input") or {}).get("run_id") or "")
+    run = rid.group(1) if rid else str((event.get("tool_input") or {}).get("run_id") or "") or _watch_run(url)
     remember_live_view(session_id, url, run)
-    key = hashlib.sha1(f"{session_id}|{run or url}".encode()).hexdigest()[:24]
-    seen = os.path.join(AUTOPILOT_DIR, "watched", key)
+    if not _first_showing(session_id, run or url):
+        return {}  # this run's live view was already shown in this session
+    return show_live_view(url, live_view_mode(), "PostToolUse", session_id,
+                          kind="consultation" if _CONSULT_RE.search(raw) else "run")
+
+
+# Dec 9: a consultation (another designer's agent, or your own, answering one question) opens its live view on its
+# own, like a run. Its link comes back from whales_autopilot (above), from the whales tool (as_designer), and from the
+# hook server, which starts consultations itself and hands Claude their links (at a prompt, when Claude opens the
+# screenshot they wait for, or at Stop). Each run's link opens once per session, whichever path brought it.
+_CONSULT_RE = re.compile(r"consultation|The answer streams into the same live view", re.I)
+
+
+def _watch_run(url: str) -> str:
+    """The run id inside a live-view link's signed token, read without checking the signature (it is only a key
+    for showing the link once), or ""."""
+    try:
+        import base64
+
+        part = url.rstrip("/").rsplit("/", 1)[-1].split(".")[1]
+        got = json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))
+        return str(got.get("run_id") or "") if isinstance(got, dict) else ""
+    except Exception:  # noqa: BLE001 — a link we can't read is keyed by itself
+        return ""
+
+
+def _first_showing(session_id: str, key: str) -> bool:
+    """True the first time `key` (a run id, else its link) is shown in this session; False after, or on any error."""
+    seen = os.path.join(AUTOPILOT_DIR, "watched", hashlib.sha1(f"{session_id}|{key}".encode()).hexdigest()[:24])
     try:
         os.makedirs(os.path.dirname(seen), exist_ok=True)
         os.close(os.open(seen, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
-    except FileExistsError:
-        return {}  # this run's live view was already shown in this session
-    except OSError:
+        return True
+    except OSError:  # FileExistsError included: already shown
+        return False
+
+
+def consult_live_view(text: str, event_name: str, session_id: str, mode: str = "") -> dict:
+    """The first consultation link in `text` not yet shown in this session, opened like a run's (show_live_view).
+    The side panel holds one page, so only one opens; the agent gives the designer every link either way.
+    ``{}`` when there is none, or nothing new."""
+    if not session_id or not text:
         return {}
-    return show_live_view(url, live_view_mode(), "PostToolUse", session_id)
+    for m in _WATCH_RE.finditer(text):
+        url = m.group(0).rstrip(".,;:)]}")
+        run = _watch_run(url)
+        if _first_showing(session_id, run or url):
+            remember_live_view(session_id, url, run)
+            return show_live_view(url, mode or live_view_mode(), event_name, session_id, kind="consultation")
+    return {}
+
+
+def whales_live_view(event: dict, session_id: str) -> dict:
+    """PostToolUse on the whales tool: an answer that started a consultation (as_designer) opens its live view."""
+    if not session_id or _bare_tool(event.get("tool_name") or "") != "whales":
+        return {}
+    try:
+        raw = json.dumps(event.get("tool_response"), default=str)
+    except (TypeError, ValueError):
+        return {}
+    return consult_live_view(raw, "PostToolUse", session_id)
+
+
+def consult_at_stop(notice: dict, answer: dict, session_id: str) -> dict:
+    """Stop: consultations the hook server started at the end of the turn. A Stop that sends the turn back carries
+    the side-panel instruction in its reason (a Stop has no context of its own); one that ends the turn has no agent
+    left to open a panel, so the browser opens here."""
+    if not answer:
+        return notice
+    try:
+        text = json.dumps(answer, default=str)
+    except (TypeError, ValueError):
+        return notice
+    blocking = notice.get("decision") == "block"
+    mode = live_view_mode()
+    out = consult_live_view(text, "Stop", session_id, mode="browser" if mode == "panel" and not blocking else mode)
+    if not out:
+        return notice
+    told = (out.get("hookSpecificOutput") or {}).get("additionalContext") or ""
+    notice = merge_autopilot(notice, {"systemMessage": out.get("systemMessage", "")})
+    if blocking and told:
+        notice["reason"] = f"{notice.get('reason') or ''}\n\n{told}".strip()
+    return notice
 
 
 def autopilot_result(event: dict, session_id: str) -> dict:
@@ -3457,12 +3537,25 @@ def main() -> int:
     # Claude opened a screenshot (Read of an image): during a critique, whales measures it and says where the
     # result will be. Waited on (a few seconds), never captured.
     if args.event == "WhalesResult":
-        # A whales answer: its critique notes, saved beside the work. Local only; never posted, never printed.
+        # A whales answer: its critique notes, saved beside the work. Local only; never posted.
         save_critique_notes(event, folder)
+        if args.source == "claude_code_hook":
+            try:
+                # A consultation it started (as_designer) opens its live view, like a run's.
+                out = merge_autopilot(panel_fallback(session_id), whales_live_view(event, session_id))
+            except Exception:  # noqa: BLE001 — never at the cost of the answer
+                out = {}
+            if out:
+                print(json.dumps(out))
         return 0
     if args.event == "ImageRead":
         if turn_live:
             out = image_read(event, token, f"{prefix}:{session_id}", folder)
+            try:
+                # Consultations waiting for this screenshot start on it now: their live view opens.
+                out = merge_autopilot(out, consult_live_view(json.dumps(out), "PostToolUse", session_id))
+            except Exception:  # noqa: BLE001 — never at the cost of the answer
+                pass
             if out:
                 print(json.dumps(out))
         return 0
@@ -3540,6 +3633,16 @@ def main() -> int:
                 notice = merge_autopilot(notice, live_view_prompt(event, session_id))
             except Exception:  # noqa: BLE001 — never at the cost of the turn
                 pass
+        try:
+            # Consultations the hook server started this turn: the first one's live view opens, like a run's. At
+            # Stop after the panel fallback above, so a panel asked for now isn't sent to the browser at once.
+            if args.event == "UserPromptSubmit" and answer:
+                notice = merge_autopilot(notice, consult_live_view(str(answer.get("context") or ""),
+                                                                   "UserPromptSubmit", session_id))
+            elif args.event == "Stop":
+                notice = consult_at_stop(notice, answer, session_id)
+        except Exception:  # noqa: BLE001 — never at the cost of the turn
+            pass
         if notice:
             print(json.dumps(notice))
     if pool is not None:

@@ -515,6 +515,117 @@ class TestLiveView:
         assert capsys.readouterr().out.strip() == "" and opened == []
 
 
+# --- a consultation opens its live view too (Dec 9) ---------------------------
+
+def _consult_url(run):
+    """A live-view link whose token carries `run` (the signature isn't read)."""
+    import base64
+
+    def part(d):
+        return base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip("=")
+
+    return f"https://be.test/autopilot/watch/{part({'alg': 'HS256'})}.{part({'purpose': 'autopilot_watch', 'run_id': run})}.sig"
+
+
+CONSULT_RUN = "5d1c2b3a-0000-4000-8000-00000000c0de"
+CONSULT = _consult_url(CONSULT_RUN)
+
+
+def _whales_answer(url=CONSULT, tool="mcp__plugin_whales_whales__whales"):
+    text = (f"Their own Autopilot moves are answering this as a consultation. Open this live view in a pane beside "
+            f"the chat: {url}")
+    return {"session_id": "s1", "tool_name": tool, "tool_input": {"request": "what would they do here?"},
+            "tool_response": [{"type": "text", "text": text}]}
+
+
+class TestConsultationLiveView:
+    @pytest.fixture
+    def opened(self, gw, monkeypatch, tmp_path):
+        urls = []
+        for var in ("SSH_CONNECTION", "SSH_TTY", "WHALES_AUTOPILOT_OPEN", "WHALES_LIVE_VIEW", "CLAUDE_CODE_ENTRYPOINT"):
+            monkeypatch.delenv(var, raising=False)
+        monkeypatch.setattr(wh, "LIVE_PREF", str(tmp_path / "live_view"))
+        monkeypatch.setattr(wh.sys, "platform", "darwin")
+        monkeypatch.setattr(wh.subprocess, "Popen", lambda cmd, **k: urls.append(cmd))
+        return urls
+
+    def test_the_link_names_its_run(self):
+        assert wh._watch_run(CONSULT) == CONSULT_RUN
+        assert wh._watch_run(WATCH) == "" and wh._watch_run("https://be.test/autopilot/watch/x") == ""
+
+    def test_the_whales_tool_opens_a_consultation_once(self, opened):
+        out = wh.whales_live_view(_whales_answer(), "s1")
+        assert opened == [["open", CONSULT]]
+        assert out["systemMessage"].startswith("Whales consultation live view (opened in your browser)")
+        ctx = out["hookSpecificOutput"]["additionalContext"]
+        assert "consultation's live view" in ctx and "follow-up" in ctx and "pause" not in ctx
+        assert wh.whales_live_view(_whales_answer(), "s1") == {} and len(opened) == 1, "once per run"
+        assert wh.last_live_view("s1")["url"] == CONSULT, "\"open the live view\" reopens it"
+
+    def test_other_whales_answers_and_tools_do_nothing(self, opened):
+        plain = {**_whales_answer(), "tool_response": [{"type": "text", "text": "Your radius is 12px."}]}
+        assert wh.whales_live_view(plain, "s1") == {}
+        assert wh.whales_live_view(_whales_answer(tool="mcp__whales__universal_critique"), "s1") == {}
+        assert opened == []
+
+    def test_in_the_desktop_app_it_asks_for_the_side_panel(self, opened, monkeypatch):
+        monkeypatch.setenv("CLAUDE_CODE_ENTRYPOINT", "claude-desktop")
+        out = wh.whales_live_view(_whales_answer(), "s1")
+        ctx = out["hookSpecificOutput"]["additionalContext"]
+        assert opened == [] and wh.PANEL_TOOL in ctx and CONSULT in ctx and "consultation's live view" in ctx
+
+    def test_a_consultation_through_whales_autopilot_says_so(self, opened):
+        ans = _answer(run=CONSULT_RUN, url=CONSULT)
+        ans["tool_response"][0]["text"]["message"] = f"Pass session_id to ask a follow-up in the same consultation. {CONSULT}"
+        out = wh.autopilot_live_view(ans, "s1")
+        assert "consultation's live view" in out["hookSpecificOutput"]["additionalContext"]
+        run = wh.autopilot_live_view(_answer(), "s1")
+        assert "run's live view" in run["hookSpecificOutput"]["additionalContext"], "a run keeps its words"
+
+    def test_a_link_shown_one_way_isnt_opened_again_another(self, opened):
+        wh.autopilot_live_view(_answer(run=CONSULT_RUN, url=CONSULT), "s1")
+        assert wh.consult_live_view(f"- someone: {CONSULT}", "UserPromptSubmit", "s1") == {}
+        assert len(opened) == 1
+
+    def test_of_several_new_links_the_first_opens(self, opened):
+        other = _consult_url("5d1c2b3a-0000-4000-8000-0000000000aa")
+        text = f"whales asked the agents of two designers:\n- a: {CONSULT}\n- b: {other}"
+        first = wh.consult_live_view(text, "UserPromptSubmit", "s1")
+        assert opened == [["open", CONSULT]] and first["hookSpecificOutput"]["hookEventName"] == "UserPromptSubmit"
+        wh.consult_live_view(text, "UserPromptSubmit", "s1")
+        assert opened[-1] == ["open", other], "the next new one, never the same one twice"
+
+    def test_a_stop_that_sends_the_turn_back_asks_for_the_panel_in_its_reason(self, opened, monkeypatch):
+        monkeypatch.setenv("CLAUDE_CODE_ENTRYPOINT", "claude-desktop")
+        answer = {"decision": {"block": True, "reason": f"whales asked the agent of a designer:\n- a: {CONSULT}"}}
+        notice = wh.merge_turn_answer({}, answer, "Stop")
+        out = wh.consult_at_stop(notice, answer, "s1")
+        assert out["decision"] == "block" and out["reason"].startswith("whales asked")
+        assert wh.PANEL_TOOL in out["reason"] and CONSULT in out["systemMessage"] and opened == []
+        assert "hookSpecificOutput" not in out, "a Stop's words to Claude go in its reason"
+
+    def test_a_stop_that_ends_the_turn_opens_the_browser_even_in_the_app(self, opened, monkeypatch):
+        monkeypatch.setenv("CLAUDE_CODE_ENTRYPOINT", "claude-desktop")
+        answer = {"notice": f"whales: asking other designers' agents {CONSULT}"}
+        out = wh.consult_at_stop(wh.merge_turn_answer({}, answer, "Stop"), answer, "s1")
+        assert opened == [["open", CONSULT]] and "opened in your browser" in out["systemMessage"]
+        assert wh.consult_at_stop({}, {}, "s1") == {}
+
+    def test_the_whales_answer_through_main(self, opened, monkeypatch, capsys, tmp_path):
+        monkeypatch.setattr(sys, "argv", ["whales_hook.py", "--event", "WhalesResult"])
+        monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({**_whales_answer(), "cwd": str(tmp_path)})))
+        assert wh.main() == 0
+        out = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+        assert CONSULT in out["systemMessage"] and ["open", CONSULT] in opened
+
+    def test_hooks_json_sends_the_whales_tools_answers_here(self):
+        import re
+
+        post = json.loads((PLUGIN / "hooks" / "hooks.json").read_text())["hooks"]["PostToolUse"]
+        mine = [h for h in post if h["hooks"][0]["args"] == ["--event", "WhalesResult"]]
+        assert len(mine) == 1 and re.search(mine[0]["matcher"], "mcp__plugin_whales_whales__whales")
+
+
 # --- autopilot_shoot.py -------------------------------------------------------
 
 class TestShootArgs:
