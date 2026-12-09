@@ -16,11 +16,18 @@ whales asks once before a critique starts, and you write that message: look at
 the screen and fill in whales' read of its goal and its product, e.g. "This
 will take about 8 minutes. My read of the goal: help hikers decide whether
 this trail fits them. Product: AllTrails. Reply **proceed with whales**, or
-correct either." whales keeps the screenshot you opened. **Send that message
+correct either." whales keeps the screenshots you opened. **Send that message
 and stop**: don't call whales or critique the screen in that turn. When the
-designer goes ahead, the critique starts with the goal and product they
-confirmed or corrected, and whales gives you its ref: use only a ref whales
-gave you, never a guessed one, and don't ask for the goal or product again.
+designer goes ahead, whales lists the screenshots it kept: name the
+designer's screen among them with `whales(intent="critique", source_id=…)`.
+It runs with the goal and product they confirmed or corrected; don't ask for
+them again.
+
+**Only the designer's own screen**: one they shared or named, or one you just
+built for them. Never a reference, an example or a comparison shot, even one
+you opened yourself ("real Felt, for side by side"), and never a link they
+gave as an example ("refer to this page") unless they ask for it to be
+critiqued. Opening a screenshot starts nothing by itself.
 
 **The rule behind every step: whales gets the real file.** Never retype a page
 into a tool call, never recreate a screen to stand in for it, and never
@@ -29,10 +36,10 @@ screenshot a copy.
 ## 1. Get the screen to whales
 
 **A screenshot or image on disk** (pasted, dragged in from Finder, or one you
-took): open it with Read. whales picks it up from there — even a large one —
-and, once the designer goes ahead, tells you its ref (`cb_1`). Then call
-`whales(ref="cb_1", client_session_id=…)`: it waits until the critique is done,
-often several minutes.
+took): open it with Read. whales keeps it — even a large one — and tells you
+its `source_id`. If it is the designer's screen, call
+`whales(intent="critique", source_id=…, client_session_id=…)`: it waits until
+the critique is done, often several minutes.
 
 - **A pasted screenshot** — Claude Code saved it to disk and gave you its path
   beside the image, as `[Image: source: <path>]`. Open that path.

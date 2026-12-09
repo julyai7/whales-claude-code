@@ -2538,8 +2538,9 @@ def _turn_call(hook_event: str, event: dict, token: str, session_key: str, folde
 
 
 def image_read(event: dict, token: str, session_key: str, folder: str) -> dict:
-    """A screenshot Claude opened: sent to whales (it starts measuring it on a critique turn). The hook output that
-    tells Claude where the measurements will be, or ``{}``."""
+    """A screenshot Claude opened: sent to whales, which keeps it on a critique turn and tells Claude its source_id
+    (Claude names the designer's screen to start a critique; opening one starts nothing, JUL-1195). The hook output
+    carrying what whales said, or ``{}``."""
     import base64
 
     path = str((event.get("tool_input") or {}).get("file_path") or "")
