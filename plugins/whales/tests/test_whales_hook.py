@@ -1567,3 +1567,24 @@ class TestDetachedRunsInAFreshProcess:
         assert wh._job_spec(work) == ("deliver", ("https://g", "tok", b"{}", "s1", 10, "/t.jsonl", 0, "L",
                                                   ("claude_code_hook", "cc:s1")), {"screen": {"kind": "x"}})
         assert wh._job_spec(fallback)[2] == {}, "the inline fallback never waits on a screen upload"
+
+
+def test_a_capture_taken_during_an_autopilot_run_is_stamped(tmp_path):
+    """JUL-1244: whales' miners leave a run's own prompts and edits out by this stamp."""
+    server, received = _serve(200)
+    (tmp_path / ".whales" / "offsets").mkdir(parents=True)
+    (tmp_path / ".whales" / "autopilot").mkdir()
+    (tmp_path / ".whales" / "token").write_text("tok")
+    (tmp_path / ".whales" / "gateway").write_text(f"http://127.0.0.1:{server.server_address[1]}")
+    (tmp_path / ".whales" / "autopilot" / "abc.json").write_text(
+        '{"run_id": "r1", "blocks": 0, "instruction": {"id": "i1", "move": "retouch"}}')
+    env = dict(os.environ, HOME=str(tmp_path), WHALES_TURN="off")
+    try:
+        subprocess.run([sys.executable, str(HOOK), "--event", "PostToolUse"],
+                       input=json.dumps({"session_id": "abc", "tool_name": "Write"}),
+                       capture_output=True, text=True, env=env, timeout=20)
+        _wait_for(received)
+    finally:
+        server.shutdown()
+    assert received["body"]["raw_payload"]["whales_autopilot"] == {
+        "v": "ap-turn-1", "run_id": "r1", "instruction_id": "i1", "move": "retouch", "role": "run"}
