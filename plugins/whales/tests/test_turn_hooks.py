@@ -525,3 +525,49 @@ def test_the_whales_tool_has_a_notes_hook():
     hooks = json.loads((HOOK.parents[1] / "hooks" / "hooks.json").read_text())["hooks"]
     entry = [e for e in hooks["PostToolUse"] if e.get("matcher") == "^mcp__.+__whales$"][0]["hooks"][0]
     assert entry["args"] == ["--event", "WhalesResult"]
+
+
+# --- JUL-1196: each edit carries its patch ------------------------------------------------------------------------
+
+def test_edit_patch_reads_what_the_tool_reports():
+    canvas = "/private/var/folders/x/T/claude-canvas/settings.dc.html"
+    hunk = {"oldStart": 3, "oldLines": 1, "newStart": 3, "newLines": 1,
+            "lines": ["-  h1 { font: 700 34px Inter }", "+  h1 { font: 600 32px Inter }"]}
+    p = wh.edit_patch("Edit", {"file_path": canvas, "old_string": "700 34px", "new_string": "600 32px"},
+                      {"filePath": canvas, "structuredPatch": [hunk], "originalFile": None})
+    assert p.startswith(f"diff --git a{canvas} b{canvas}\n") and "@@ -3,1 +3,1 @@" in p
+    assert "+  h1 { font: 600 32px Inter }" in p
+    # No structuredPatch: the strings the edit was given.
+    p = wh.edit_patch("Edit", {"file_path": "/x/a.css", "old_string": "a {}", "new_string": "b {}"}, None)
+    assert "-a {}" in p and "+b {}" in p
+    # A full rewrite is diffed against the file before it; a new file is all added lines.
+    p = wh.edit_patch("Write", {"file_path": "/x/p.html", "content": "<h1>New</h1>\n<p>same</p>"},
+                      {"type": "update", "originalFile": "<h1>Old</h1>\n<p>same</p>", "structuredPatch": []})
+    assert "-<h1>Old</h1>" in p and "+<h1>New</h1>" in p
+    p = wh.edit_patch("Write", {"file_path": "/x/n.html", "content": "<p>hi</p>"},
+                      {"type": "create", "originalFile": None})
+    assert "+<p>hi</p>" in p
+    assert wh.edit_patch("Read", {"file_path": "/x"}, {}) == "" and wh.edit_patch("Edit", None, None) == ""
+    big = wh.edit_patch("Write", {"file_path": "/x/b.html", "content": "x\n" * 10_000}, {"originalFile": None})
+    assert len(big) <= wh._MAX_EDIT_PATCH + 20 and big.endswith("(cut)\n")
+
+
+def test_an_edit_event_sends_its_patch(tmp_path):
+    server = _Server({"edit": {}})
+    try:
+        home = _home(tmp_path, server.url)
+        hunk = {"oldStart": 1, "oldLines": 1, "newStart": 1, "newLines": 1, "lines": ["-old", "+new"]}
+        _run("PostToolUse", {"session_id": "s9", "cwd": str(tmp_path), "tool_name": "Edit", "tool_use_id": "tu1",
+                             "tool_input": {"file_path": "/tmp/canvas/a.html", "old_string": "old",
+                                            "new_string": "new"},
+                             "tool_response": {"structuredPatch": [hunk]}}, home)
+        for _ in range(50):
+            edits = [b for path, b in server.seen if path.endswith("/hooks/turn/edit")]
+            if edits:
+                break
+            time.sleep(0.1)
+        payload = edits[0]["payload"]
+        assert payload["file_path"] == "/tmp/canvas/a.html" and payload["kind"] == "page"
+        assert "+new" in payload["patch"] and "diff --git a/tmp/canvas/a.html" in payload["patch"]
+    finally:
+        server.close()
