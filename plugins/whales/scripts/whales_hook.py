@@ -2298,6 +2298,56 @@ def merge_turn_answer(out: dict, answer: dict, hook_event_name: str) -> dict:
     return out
 
 
+# One edit's patch, sent with its edit event (JUL-1196): whales' end-of-turn check reads the project's git diff,
+# which misses a file outside it (a canvas, a scratch folder, another repo). Capped like the server keeps it.
+_MAX_EDIT_PATCH = 8_000
+
+
+def edit_patch(tool: str, tool_input: dict, tool_response) -> str:
+    """The edit as a git-style patch for its absolute path, or ``""``. Read from what the tool already reports:
+    ``structuredPatch`` (Edit, MultiEdit, and Write over an existing file), else the strings it was given (a new file
+    is all added lines; a Write with ``originalFile`` is diffed against it). Never raises."""
+    try:
+        import difflib
+
+        ti = tool_input if isinstance(tool_input, dict) else {}
+        tr = tool_response if isinstance(tool_response, dict) else {}
+        path = str(ti.get("file_path") or tr.get("filePath") or "")
+        if not path or tool not in ("Edit", "MultiEdit", "Write"):
+            return ""
+        rel = path.lstrip("/")
+        lines: list = []
+        hunks = tr.get("structuredPatch")
+        if isinstance(hunks, list) and hunks:
+            for h in hunks:
+                if not isinstance(h, dict):
+                    continue
+                lines.append(f"@@ -{h.get('oldStart', 0)},{h.get('oldLines', 0)} "
+                              f"+{h.get('newStart', 0)},{h.get('newLines', 0)} @@")
+                lines += [str(x) for x in (h.get("lines") or [])]
+        elif tool == "Write":
+            before = tr.get("originalFile")
+            after = str(ti.get("content") or "")
+            if isinstance(before, str):
+                lines = list(difflib.unified_diff(before.splitlines(), after.splitlines(), lineterm="", n=2))[2:]
+            else:
+                lines = ["@@ new file @@", *("+" + x for x in after.splitlines())]
+        else:
+            edits = ti.get("edits") if tool == "MultiEdit" else [ti]
+            for e in edits or []:
+                if not isinstance(e, dict):
+                    continue
+                lines.append("@@ edit @@")
+                lines += ["-" + x for x in str(e.get("old_string") or "").splitlines()]
+                lines += ["+" + x for x in str(e.get("new_string") or "").splitlines()]
+        if not lines:
+            return ""
+        text = f"diff --git a/{rel} b/{rel}\n--- a/{rel}\n+++ b/{rel}\n" + "\n".join(lines) + "\n"
+        return text if len(text) <= _MAX_EDIT_PATCH else text[:_MAX_EDIT_PATCH] + "\n… (cut)\n"
+    except Exception:  # noqa: BLE001 — an edit event goes on without its patch
+        return ""
+
+
 def edit_kind(path: str) -> str:
     ext = os.path.splitext(path or "")[1].lower()
     if ext in (".png", ".jpg", ".jpeg", ".webp", ".gif"):
@@ -3366,11 +3416,15 @@ def main() -> int:
         # Joined before anything below forks (run_detached): forking with a live thread can deadlock the child.
         pool.shutdown(wait=True)
 
-    # A file edit: sent in the background (the server only records it for now), so an edit never waits on it.
+    # A file edit: sent in the background, so an edit never waits on it. It carries the edit's patch, which the end-of-
+    # turn check reads for files outside the project's git diff (JUL-1196).
     if turn_live and args.event == "PostToolUse":
         edit = {"tool": event.get("tool_name"), "file_path": (event.get("tool_input") or {}).get("file_path")
                 or (event.get("tool_input") or {}).get("notebook_path")}
         edit["kind"] = edit_kind(edit["file_path"] or "")
+        patch = edit_patch(str(event.get("tool_name") or ""), event.get("tool_input") or {}, event.get("tool_response"))
+        if patch:
+            edit["patch"] = patch
         body = {"client_session_id": f"{prefix}:{session_id}", "host": "claude_code", "cwd": folder,
                 "event_id": f"edit:{event.get('tool_use_id') or ''}", "payload": edit}
         run_detached(lambda: turn_event(gateway_url(), token, "edit", body, TURN_DEADLINES["edit"]))
