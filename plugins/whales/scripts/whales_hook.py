@@ -2584,6 +2584,10 @@ def _turn_call(hook_event: str, event: dict, token: str, session_key: str, folde
     body["payload"] = {"reply": str(event.get("last_assistant_message") or "")[:20_000],
                        "diff_stat": diff_stat(folder), "continuation": bool(event.get("stop_hook_active")),
                        **stop_evidence(session_key, folder, event.get("transcript_path") or "")}
+    hint = autopilot_turn_hint(str(event.get("session_id") or ""))
+    if hint:
+        # Contract B's hint: whales reads the run itself and goes by this only when it can't.
+        body["payload"]["autopilot_turn"] = hint
     return turn_event(gateway_url(), token, "stop", body, TURN_DEADLINES["stop"])
 
 
@@ -2704,15 +2708,123 @@ def autopilot_running(session_id: str) -> bool:
         return False
 
 
+def _marker_update(session_id: str, **fields) -> dict:
+    """Merge ``fields`` into the session's marker (its other keys kept) and return it."""
+    path = _autopilot_marker(session_id)
+    state = _read_json(path, {})
+    state = {**(state if isinstance(state, dict) else {}), **fields}
+    _write_json(path, state)
+    return state
+
+
 def note_autopilot_call(event: dict) -> None:
-    """PreToolUse on whales_autopilot: mark this session as running autopilot.
-    The agent acting on the run also resets the Stop-block count."""
+    """PreToolUse on whales_autopilot: mark this session as running autopilot, and that this turn acted on the run
+    (``touched``, Contract B's hint at Stop). The agent acting on the run also resets the Stop-block count, and a
+    ``next`` returning the instruction it was given clears it from the marker."""
     session_id = event.get("session_id") or ""
     if not session_id or _bare_tool(event.get("tool_name") or "") != AUTOPILOT_TOOL:
         return
-    path = _autopilot_marker(session_id)
-    _write_json(path, {"run_id": _read_json(path, {}).get("run_id"), "blocks": 0})
+    state = _read_json(_autopilot_marker(session_id), {})
+    state = state if isinstance(state, dict) else {}
+    fields: dict = {"run_id": state.get("run_id"), "blocks": 0, "touched": True}
+    tool_input = event.get("tool_input") if isinstance(event.get("tool_input"), dict) else {}
+    result = tool_input.get("result") if isinstance(tool_input.get("result"), dict) else {}
+    held = state.get("instruction") if isinstance(state.get("instruction"), dict) else {}
+    if tool_input.get("action") == "next" and held.get("id") and result.get("instruction_id") == held.get("id"):
+        fields["instruction"] = None
+    _marker_update(session_id, **fields)
     autopilot_wake_release(session_id)  # the agent is acting on the run: no wake-up needed
+
+
+def _autopilot_reply(tool_response) -> dict:
+    """whales_autopilot's answer as a dict: as given, or the JSON in its text blocks. ``{}`` when none parses."""
+    if isinstance(tool_response, dict) and ("run_id" in tool_response or "instruction" in tool_response):
+        return tool_response
+    blocks = tool_response if isinstance(tool_response, list) else [tool_response]
+    for block in blocks:
+        text = block.get("text") if isinstance(block, dict) else block
+        if not isinstance(text, str):
+            continue
+        try:
+            value = json.loads(text)
+        except ValueError:
+            continue
+        if isinstance(value, dict):
+            return value
+    return {}
+
+
+def note_autopilot_instruction(event: dict, session_id: str) -> None:
+    """PostToolUse on whales_autopilot: the instruction the run just gave Claude, ``{id, move}``, kept on the marker
+    until a ``next`` returns it (Contract B's plugin hint, for when whales can't read the run at Stop)."""
+    if not session_id or _bare_tool(event.get("tool_name") or "") != AUTOPILOT_TOOL:
+        return
+    reply = _autopilot_reply(event.get("tool_response"))
+    ins = reply.get("instruction") if isinstance(reply.get("instruction"), dict) else None
+    fields: dict = {}
+    if reply.get("run_id"):
+        fields["run_id"] = str(reply["run_id"])
+    if ins and ins.get("id"):
+        fields["instruction"] = {"id": str(ins["id"]), "move": str(ins.get("move") or "")}
+    if fields and os.path.isfile(_autopilot_marker(session_id)):
+        _marker_update(session_id, **fields)
+
+
+def _routed_file(session_id: str) -> str:
+    return os.path.join(AUTOPILOT_DIR, "routed", os.path.basename(_autopilot_marker(session_id)))
+
+
+def note_routing(session_id: str, answer: dict) -> None:
+    """The hook server routes this designer's work to Autopilot runs (its answer carries ``autopilot.routing``):
+    remembered for the session, with the turn's tag, so the hook server keeps hearing the run's turns."""
+    ap = answer.get("autopilot") if isinstance(answer, dict) else None
+    if not session_id or not isinstance(answer, dict) or not answer:
+        return
+    if not isinstance(ap, dict) or not ap.get("routing"):
+        try:
+            os.remove(_routed_file(session_id))  # the hook server answered without it: routing is off now
+        except OSError:
+            pass
+        return
+    _write_json(_routed_file(session_id), {"at": int(time.time()),
+                                           "turn": ap.get("turn") if isinstance(ap.get("turn"), dict) else None})
+
+
+def autopilot_routed(session_id: str) -> bool:
+    """The hook server said it routes this session's runs (within the marker's own age limit)."""
+    if not session_id:
+        return False
+    try:
+        return time.time() - os.path.getmtime(_routed_file(session_id)) < _AUTOPILOT_MARKER_MAX_AGE_S
+    except OSError:
+        return False
+
+
+def autopilot_turn_hint(session_id: str) -> dict:
+    """Contract B's hint for the Stop payload: the run going and whether this turn acted on it. Whales reads the run
+    itself and uses this only when it can't. ``{}`` with no run going."""
+    if not autopilot_running(session_id):
+        return {}
+    state = _read_json(_autopilot_marker(session_id), {})
+    state = state if isinstance(state, dict) else {}
+    ins = state.get("instruction") if isinstance(state.get("instruction"), dict) else None
+    return {"v": "ap-turn-1", "run_id": state.get("run_id"), "run_turn": bool(state.get("touched")),
+            "instruction": ins}
+
+
+def capture_run_stamp(session_id: str) -> dict:
+    """JUL-1244: what marks a capture taken while a run is going in the session, so whales' miners leave the run's
+    own prompts and edits out of what they learn from the designer. ``{}`` with no run going."""
+    if not autopilot_running(session_id):
+        return {}
+    state = _read_json(_autopilot_marker(session_id), {})
+    state = state if isinstance(state, dict) else {}
+    ins = state.get("instruction") if isinstance(state.get("instruction"), dict) else {}
+    routed = _read_json(_routed_file(session_id), {}) if autopilot_routed(session_id) else {}
+    tag = (routed or {}).get("turn") if isinstance((routed or {}).get("turn"), dict) else {}
+    return {"v": "ap-turn-1", "run_id": state.get("run_id") or tag.get("run_id"),
+            "instruction_id": ins.get("id") or tag.get("instruction_id"), "move": ins.get("move"),
+            "role": tag.get("role") or "run"}
 
 
 def autopilot_check(url: str, token: str, session_key: str):
@@ -2730,10 +2842,12 @@ def autopilot_check(url: str, token: str, session_key: str):
     return check if isinstance(check, dict) else None
 
 
-def autopilot_output(event_name: str, event: dict, session_id: str, prefix: str) -> dict:
+def autopilot_output(event_name: str, event: dict, session_id: str, prefix: str, *, server_routed: bool = False) -> dict:
     """What autopilot adds to this Stop or UserPromptSubmit answer: ``{}``, a
     Stop block, or ``hookSpecificOutput.additionalContext``. Fail-open: any
-    error, and the turn goes on as if autopilot were not there."""
+    error, and the turn goes on as if autopilot were not there. ``server_routed``: the hook server answered this
+    event and routes the session's runs (Contract B): it already passed the designer's message to the run and
+    decides the Stop block, so neither is said again here."""
     if event_name not in ("Stop", "UserPromptSubmit") or not session_id:
         return {}
     if event_name == "UserPromptSubmit":
@@ -2741,6 +2855,8 @@ def autopilot_output(event_name: str, event: dict, session_id: str, prefix: str)
     path = _autopilot_marker(session_id)
     if not os.path.isfile(path):
         return {}
+    if event_name == "UserPromptSubmit":
+        _marker_update(session_id, touched=False)  # a new turn: it hasn't acted on the run yet
     if event_name == "Stop" and event.get("stop_hook_active"):
         return {}
     token = _read(TOKEN_FILE)
@@ -2764,12 +2880,14 @@ def autopilot_output(event_name: str, event: dict, session_id: str, prefix: str)
     out: dict = {}
     if not check.get("waiting_host"):
         blocks = 0
+    elif event_name == "Stop" and server_routed:
+        pass  # whales sends the turn back itself (its reason wins); counting here too would double it
     elif event_name == "Stop" and blocks < _AUTOPILOT_MAX_BLOCKS:
         blocks += 1
         out = {"decision": "block",
                "reason": f"Whales autopilot run {run_id} has a move waiting. Call whales_autopilot with "
                          "action=next (follow the whales-autopilot skill)."}
-    if event_name == "UserPromptSubmit" and check.get("waiting_person"):
+    if event_name == "UserPromptSubmit" and check.get("waiting_person") and not server_routed:
         lines = [f"Whales autopilot run {run_id} is waiting on the designer:"]
         for q in check.get("questions") or []:
             if isinstance(q, dict) and q.get("question"):
@@ -2778,7 +2896,7 @@ def autopilot_output(event_name: str, event: dict, session_id: str, prefix: str)
                      "(one call per question, their words as text); otherwise ask them.")
         out = {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit",
                                       "additionalContext": "\n".join(lines)}}
-    _write_json(path, {"run_id": run_id, "blocks": blocks})
+    _marker_update(session_id, run_id=run_id, blocks=blocks)
     return out
 
 
@@ -3276,6 +3394,11 @@ def main() -> int:
 
     # Not a capture event: a whales_autopilot answer, whose run's live view opens once (Claude Code only).
     if args.event == "AutopilotResult":
+        if args.source == "claude_code_hook":
+            try:
+                note_autopilot_instruction(event, session_id)
+            except Exception:  # noqa: BLE001 — a hint only: never at the cost of the live view
+                pass
         out = autopilot_result(event, session_id) if args.source == "claude_code_hook" else {}
         if out:
             print(json.dumps(out))
@@ -3326,8 +3449,10 @@ def main() -> int:
     git = git_info(session_folder(event)) if args.event == "SessionStart" else {}
     # The hook server's calls run beside the existing ones (product question, product context), so their waits
     # overlap rather than add up.
+    # An Autopilot session keeps the hook server out, unless the hook server routes this designer's runs
+    # (Contract B: it then knows the run's turns from whales' own records and leaves them ungraded).
     turn_live = (args.source == "claude_code_hook" and bool(session_id and token) and state != "rejected"
-                 and turn_on() and not autopilot_running(session_id))
+                 and turn_on() and (not autopilot_running(session_id) or autopilot_routed(session_id)))
     folder = session_folder(event)
     # Claude opened a screenshot (Read of an image): during a critique, whales measures it and says where the
     # result will be. Waited on (a few seconds), never captured.
@@ -3344,7 +3469,7 @@ def main() -> int:
     # The background Stop hook (asyncRewake): exit 2 wakes Claude with what finished; anything else is silent.
     if args.event == "StopWake":
         if args.source == "claude_code_hook" and session_id and autopilot_running(session_id):
-            # The hook server stays out of an autopilot session, but the run itself can need the agent.
+            # The run itself can need the agent: its wake-ups come first, routed or not.
             ap_token = _read(TOKEN_FILE)
             return autopilot_wake(ap_token, f"{prefix}:{session_id}", session_id) if ap_token else 0
         return stop_wake(token, f"{prefix}:{session_id}", folder) if turn_live else 0
@@ -3380,6 +3505,7 @@ def main() -> int:
             )
         answer = _turn_result(turn_future)
         if answer:
+            note_routing(session_id, answer)
             write_turn_files(git.get("root") or folder, answer.get("files"))
             merge_turn_answer(out, answer, "SessionStart")
         print(json.dumps(out))
@@ -3396,10 +3522,13 @@ def main() -> int:
         if question and question not in str(answer.get("context") or ""):
             notice["hookSpecificOutput"] = {"hookEventName": "UserPromptSubmit", "additionalContext": question}
         if answer:
+            note_routing(session_id, answer)
             root = _git_out(folder, "rev-parse", "--show-toplevel") if folder else ""
             write_turn_files(root or folder, answer.get("files"))
             merge_turn_answer(notice, answer, args.event)
-        notice = merge_autopilot(notice, autopilot_output(args.event, event, session_id, prefix))
+        routed = bool(answer and isinstance(answer.get("autopilot"), dict) and answer["autopilot"].get("routing"))
+        notice = merge_autopilot(notice, autopilot_output(args.event, event, session_id, prefix,
+                                                          server_routed=routed))
         if args.event == "Stop":
             try:
                 # The side panel was asked for this turn and the agent never opened it: the browser, now.
@@ -3463,6 +3592,14 @@ def main() -> int:
     # payload says beforeSubmitPrompt / afterFileEdit, and the backend passes
     # read this to treat both hosts alike.
     payload["raw_payload"]["whales_event"] = args.event
+    if args.source in ("claude_code_hook", "cursor_hook") and session_id:
+        try:
+            run = capture_run_stamp(session_id)
+        except Exception:  # noqa: BLE001 — never at the cost of the capture
+            run = {}
+        if run:
+            # JUL-1244: taken while an Autopilot run was going: the run's turn, which whales' miners leave out.
+            payload["raw_payload"]["whales_autopilot"] = run
     payload["raw_payload"]["client_ts"] = sent_at
     if git:
         payload["raw_payload"]["whales_git"] = git

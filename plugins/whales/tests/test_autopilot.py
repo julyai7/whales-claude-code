@@ -93,12 +93,12 @@ class TestOnlyAutopilotSessionsCheck:
         wh.note_autopilot_call({"session_id": "s1", "tool_name": "mcp__plugin_whales_whales__universal_critique"})
         assert not Path(wh._autopilot_marker("s1")).exists()
         wh.note_autopilot_call({"session_id": "s1", "tool_name": "mcp__plugin_whales_whales__whales_autopilot"})
-        assert json.loads(Path(wh._autopilot_marker("s1")).read_text()) == {"run_id": None, "blocks": 0}
+        assert json.loads(Path(wh._autopilot_marker("s1")).read_text()) == {"run_id": None, "blocks": 0, "touched": True}
 
     def test_a_tool_call_resets_the_block_count_and_keeps_the_run(self, gw):
         _mark(run_id="r1", blocks=2)
         wh.note_autopilot_call({"session_id": "s1", "tool_name": "mcp__whales__whales_autopilot"})
-        assert json.loads(Path(wh._autopilot_marker("s1")).read_text()) == {"run_id": "r1", "blocks": 0}
+        assert json.loads(Path(wh._autopilot_marker("s1")).read_text()) == {"run_id": "r1", "blocks": 0, "touched": True}
 
     def test_the_tool_gets_the_session_id_injected(self):
         out = wh.session_id_injection({"tool_name": "mcp__whales__whales_autopilot", "session_id": "s1",
@@ -774,3 +774,89 @@ def test_hooks_json_gives_the_wake_up_time_for_a_whole_run():
     hooks = json.loads((PLUGIN / "hooks" / "hooks.json").read_text())["hooks"]
     wake = [h for entry in hooks["Stop"] for h in entry["hooks"] if h["args"] == ["--event", "StopWake"]][0]
     assert wake["asyncRewake"] is True and wake["timeout"] > wh.AUTOPILOT_WAKE_S > wh.WAKE_TOTAL_S
+
+
+class TestRunTurnsWithTheHookServer:
+    """Session 1D: the marker keeps the instruction Claude was given, the Stop payload carries Contract B's hint, a
+    session whose runs the hook server routes keeps hearing from it, and captures taken during a run are stamped
+    (JUL-1244)."""
+
+    TOOL = "mcp__plugin_whales_whales__whales_autopilot"
+
+    def _given(self, ins_id="i1", move="retouch", run="r1"):
+        reply = {"run_id": run, "status": "waiting_host", "instruction": {"id": ins_id, "move": move}}
+        wh.note_autopilot_instruction({"tool_name": self.TOOL,
+                                       "tool_response": [{"type": "text", "text": json.dumps(reply)}]}, "s1")
+
+    def test_the_marker_keeps_the_instruction_until_next_returns_it(self, gw):
+        wh.note_autopilot_call({"session_id": "s1", "tool_name": self.TOOL, "tool_input": {"action": "start"}})
+        self._given()
+        state = json.loads(Path(wh._autopilot_marker("s1")).read_text())
+        assert state["instruction"] == {"id": "i1", "move": "retouch"} and state["run_id"] == "r1"
+        # Another run call keeps it; a next returning another id keeps it; returning this one clears it.
+        wh.note_autopilot_call({"session_id": "s1", "tool_name": self.TOOL,
+                                "tool_input": {"action": "next", "result": {"instruction_id": "i0"}}})
+        assert json.loads(Path(wh._autopilot_marker("s1")).read_text())["instruction"]["id"] == "i1"
+        wh.note_autopilot_call({"session_id": "s1", "tool_name": self.TOOL,
+                                "tool_input": {"action": "next", "result": {"instruction_id": "i1"}}})
+        assert json.loads(Path(wh._autopilot_marker("s1")).read_text())["instruction"] is None
+        # The Stop check keeps the marker's other keys.
+        self._given("i2", "build")
+        gw.answer = _waiting_host()
+        wh.autopilot_output("Stop", {"session_id": "s1"}, "s1", "cc")
+        assert json.loads(Path(wh._autopilot_marker("s1")).read_text())["instruction"]["id"] == "i2"
+
+    def test_no_instruction_without_a_marker(self, gw):
+        self._given()
+        assert not Path(wh._autopilot_marker("s1")).exists()
+
+    def test_the_stop_hint_says_whether_this_turn_acted_on_the_run(self, gw):
+        assert wh.autopilot_turn_hint("s1") == {}
+        wh.note_autopilot_call({"session_id": "s1", "tool_name": self.TOOL, "tool_input": {"action": "start"}})
+        self._given()
+        assert wh.autopilot_turn_hint("s1") == {"v": "ap-turn-1", "run_id": "r1", "run_turn": True,
+                                                "instruction": {"id": "i1", "move": "retouch"}}
+        gw.answer = {"run_id": "r1", "status": "running", "waiting_host": False, "waiting_person": False}
+        wh.autopilot_output("UserPromptSubmit", {"session_id": "s1"}, "s1", "cc")   # a new turn
+        assert wh.autopilot_turn_hint("s1")["run_turn"] is False
+
+    def test_the_stop_payload_carries_the_hint(self, gw, monkeypatch):
+        sent = {}
+        monkeypatch.setattr(wh, "turn_git", lambda folder, git: {})
+        monkeypatch.setattr(wh, "diff_stat", lambda folder: "")
+        monkeypatch.setattr(wh, "stop_evidence", lambda *a: {})
+        monkeypatch.setattr(wh, "turn_event", lambda url, token, kind, body, deadline: sent.update(body) or {})
+        wh._turn_call("Stop", {"session_id": "s1"}, "tok", "cc:s1", "", {})
+        assert "autopilot_turn" not in sent["payload"]
+        _mark(run_id="r1", touched=True)
+        wh._turn_call("Stop", {"session_id": "s1"}, "tok", "cc:s1", "", {})
+        assert sent["payload"]["autopilot_turn"]["run_id"] == "r1"
+        assert sent["payload"]["autopilot_turn"]["run_turn"] is True
+
+    def test_routing_is_remembered_from_the_answer_and_dropped_when_it_stops(self, gw):
+        assert not wh.autopilot_routed("s1")
+        wh.note_routing("s1", {"context": "x"})
+        assert not wh.autopilot_routed("s1")
+        wh.note_routing("s1", {"autopilot": {"v": "ap-turn-1", "routing": True, "turn": {"role": "steer"}}})
+        assert wh.autopilot_routed("s1")
+        assert not Path(wh._autopilot_marker("s1")).exists()     # not mistaken for a run going
+        wh.note_routing("s1", {"context": "x"})
+        assert not wh.autopilot_routed("s1")
+
+    def test_a_routed_session_leaves_the_block_and_the_answer_lines_to_whales(self, gw):
+        _mark(run_id="r1")
+        gw.answer = _waiting_host()
+        assert wh.autopilot_output("Stop", {"session_id": "s1"}, "s1", "cc", server_routed=True) == {}
+        assert wh.autopilot_output("Stop", {"session_id": "s1"}, "s1", "cc")["decision"] == "block"
+        gw.answer = {"run_id": "r1", "status": "waiting_person", "waiting_host": False, "waiting_person": True,
+                     "questions": [{"question": "Which goal?"}]}
+        assert wh.autopilot_output("UserPromptSubmit", {"session_id": "s1"}, "s1", "cc", server_routed=True) == {}
+        assert "Which goal?" in json.dumps(wh.autopilot_output("UserPromptSubmit", {"session_id": "s1"}, "s1", "cc"))
+
+    def test_captures_during_a_run_are_stamped(self, gw):
+        assert wh.capture_run_stamp("s1") == {}
+        _mark(run_id="r1", instruction={"id": "i1", "move": "retouch"})
+        assert wh.capture_run_stamp("s1") == {"v": "ap-turn-1", "run_id": "r1", "instruction_id": "i1",
+                                              "move": "retouch", "role": "run"}
+        wh.note_routing("s1", {"autopilot": {"routing": True, "turn": {"run_id": "r1", "role": "steer"}}})
+        assert wh.capture_run_stamp("s1")["role"] == "steer"

@@ -223,6 +223,28 @@ def test_an_autopilot_run_keeps_the_hook_server_out_of_the_session(tmp_path):
     assert "build new" in other.stdout
 
 
+def test_a_routed_session_keeps_the_hook_server_through_its_run(tmp_path):
+    # Session 1D: when the hook server routes this designer's runs (its answer says so), it keeps hearing the run's
+    # turns (it leaves them ungraded itself), the Stop carries Contract B's hint, and its Stop block stands alone.
+    routed = {"v": "ap-turn-1", "routing": True, "turn": None}
+    server = _Server({"prompt": {"context": "whales · passed to the run", "autopilot": routed},
+                      "stop": {"decision": {"block": True, "reason": "send the result of i1"}, "autopilot": routed}})
+    home = _home(tmp_path, server.url)
+    (home / ".whales" / "autopilot").mkdir()
+    try:
+        first = _run("UserPromptSubmit", {"session_id": "s7", "prompt": "retouch the pricing page"}, home)
+        (home / ".whales" / "autopilot" / "s7.json").write_text(
+            '{"run_id": "r1", "blocks": 0, "touched": true, "instruction": {"id": "i1", "move": "retouch"}}')
+        s = _run("Stop", {"session_id": "s7", "last_assistant_message": "Started it."}, home)
+    finally:
+        server.close()
+    assert "passed to the run" in first.stdout
+    out = json.loads(s.stdout)
+    assert out["decision"] == "block" and out["reason"] == "send the result of i1"
+    stop = [b for p, b in server.seen if p == "/hooks/turn/stop"]
+    assert stop and stop[0]["payload"]["autopilot_turn"]["instruction"] == {"id": "i1", "move": "retouch"}
+
+
 def test_a_stale_autopilot_marker_lets_the_hook_server_back(tmp_path, monkeypatch):
     monkeypatch.setattr(wh, "AUTOPILOT_DIR", str(tmp_path))
     marker = tmp_path / "s6.json"
