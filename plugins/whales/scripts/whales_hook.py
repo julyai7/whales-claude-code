@@ -2992,6 +2992,26 @@ def autopilot_lead_text(check: dict, *, with_status: bool = False) -> str:
             f"{f' (next: {steps})' if steps else ''}.{after}")
 
 
+def _version_seq(check: dict):
+    """Dec 13: the newest wireframe or version the run drew (the check's `version.seq`); None before any, or from a
+    whales that doesn't report it, which then never wakes the agent for one."""
+    v = check.get("version")
+    return v.get("seq") if isinstance(v, dict) else None
+
+
+def autopilot_version_text(check: dict) -> str:
+    """What the woken agent reads when the run drew a new wireframe or version while the chat sat idle: say it in
+    one line, with the point it acts on, so the designer isn't left with a silent chat for minutes of reworks."""
+    run_id = check.get("run_id") or ""
+    v = check.get("version") or {}
+    tag, why = str(v.get("tag") or "").strip(), str(v.get("why") or "").strip()
+    kind = "wireframe" if v.get("wireframe") else "version"
+    lead = str((check.get("lead") or {}).get("name") or "").strip()
+    return (f"While you were idle, whales autopilot run {run_id} drew {kind} {tag}"
+            f"{f' on {lead}' + chr(39) + 's way' if lead else ''}{f', acting on: {why}' if why else ''}. "
+            f"Tell the designer in one line what's new in {tag} and why, in plain words; it's in the live view.")
+
+
 def autopilot_wake(token: str, session_key: str, session_id: str, total_s: "float | None" = None,
                    poll_s: float = _AUTOPILOT_WAKE_POLL_S) -> int:
     """StopWake in a session running autopilot: watch the run; on news the agent must act on, print it and exit 2
@@ -3005,7 +3025,7 @@ def autopilot_wake(token: str, session_key: str, session_id: str, total_s: "floa
     claim = _wake_claim(session_id)
     ends = time.monotonic() + total_s
     seen = None
-    seen_lead = None
+    seen_lead = seen_ver = None
     failures = 0
     url = gateway_url()
     while True:
@@ -3028,15 +3048,21 @@ def autopilot_wake(token: str, session_key: str, session_id: str, total_s: "floa
             # Dec 13 (Eun): a teammate made lead from the live view's room is news too: the chat says whose way it goes on
             lead_now = _lead_seq(check)
             lead_moved = seen is not None and lead_now is not None and lead_now != seen_lead
-            if news or lead_moved:
+            # and so is each new wireframe or version: the chat says what changed and why, not minutes of silence
+            ver_now = _version_seq(check)
+            ver_moved = seen is not None and ver_now is not None and ver_now != seen_ver
+            if news or lead_moved or ver_moved:
                 if not _wake_still_mine(session_id, claim):
                     return 0
                 autopilot_wake_release(session_id)
-                text = "\n".join(t for t in ((autopilot_lead_text(check, with_status=news) if lead_moved else ""),
+                text = "\n".join(t for t in ((autopilot_lead_text(check, with_status=True) if lead_moved else ""),
+                                              (autopilot_version_text(check) if ver_moved else ""),
                                               (autopilot_wake_text(check) if news else "")) if t)
+                if not news:
+                    text += "\nDon't call whales_autopilot for this: the run carries on by itself."
                 sys.stderr.write(text + "\n")
                 return 2
-            seen, seen_lead = now, lead_now
+            seen, seen_lead, seen_ver = now, lead_now, ver_now
         if time.monotonic() + poll_s >= ends:
             if _wake_still_mine(session_id, claim):
                 autopilot_wake_release(session_id)

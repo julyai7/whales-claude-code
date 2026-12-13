@@ -747,6 +747,26 @@ class TestWakeOnSteer:
         err = capsys.readouterr().err
         assert code == 2 and "made Elisha lead" in err and "action=next" in err and "Don't call" not in err
 
+    # Dec 13: each new wireframe or version is said in chat, with the point it acts on
+    def test_a_new_wireframe_wakes_it_to_say_whats_new(self, watch, capsys):
+        w = lambda seq, tag, why: {**_check("running"), "lead": {"seq": 4, "name": "Elisha", "next": []},
+                                   "version": {"seq": seq, "tag": tag, "wireframe": True, "why": why}}
+        code, _ = watch([w(20, "w1", "First."), w(31, "w2", "Show what 'Plan for Tue' turns into.")])
+        err = capsys.readouterr().err
+        assert code == 2 and "drew wireframe w2 on Elisha's way" in err and "Plan for Tue" in err
+        assert "made Elisha lead" not in err and err.count("Don't call whales_autopilot") == 1
+
+    def test_the_version_it_already_saw_doesnt_wake_it(self, watch, capsys):
+        v = {**_check("running"), "version": {"seq": 20, "tag": "w1", "wireframe": True, "why": ""}}
+        code, _ = watch([v] * 4, total_s=3.5)
+        assert code == 0 and capsys.readouterr().err == ""
+
+    def test_a_new_version_with_a_move_waiting_says_both(self, watch, capsys):
+        both = {**_check("waiting_host", message="i2"), "version": {"seq": 8, "tag": "v2", "wireframe": False, "why": "x"}}
+        code, _ = watch([_check("running"), both])
+        err = capsys.readouterr().err
+        assert code == 2 and "drew version v2" in err and "action=next" in err and "Don't call" not in err
+
     def test_a_run_the_designer_stopped_ends_the_watch_quietly(self, watch, capsys):
         code, calls = watch([_check("running"), _check("stopped")])
         assert code == 0 and len(calls) == 2 and capsys.readouterr().err == ""
