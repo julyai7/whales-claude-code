@@ -2968,6 +2968,30 @@ def autopilot_wake_text(check: dict) -> str:
     return f"{head} {check.get('message') or ''}".strip()
 
 
+def _lead_seq(check: dict):
+    """Dec 13: which change of lead the run is on (the check's `lead.seq`); None before any, or from a whales that
+    doesn't report the lead yet, which then never wakes the agent for one."""
+    lead = check.get("lead")
+    return lead.get("seq") if isinstance(lead, dict) else None
+
+
+def autopilot_lead_text(check: dict, *, with_status: bool = False) -> str:
+    """What the woken agent reads when the designer changed the run's lead in the live view's room: say so in chat,
+    in one line, with whose way the run goes on and their next steps."""
+    run_id = check.get("run_id") or ""
+    lead = check.get("lead") or {}
+    name = str(lead.get("name") or "").strip()
+    steps = " → ".join(str(n) for n in (lead.get("next") or []) if n)
+    after = "" if with_status else " Don't call whales_autopilot for this: the run carries on by itself."
+    if not name:
+        return (f"While you were idle, the designer took the lead off every teammate in the live view of whales "
+                f"autopilot run {run_id}. Tell them in one line that the run goes on without a teammate's process."
+                f"{after}")
+    return (f"While you were idle, the designer made {name} lead in the live view of whales autopilot run {run_id}. "
+            f"Tell them in one line that the run goes on {name}'s way from where it stands"
+            f"{f' (next: {steps})' if steps else ''}.{after}")
+
+
 def autopilot_wake(token: str, session_key: str, session_id: str, total_s: "float | None" = None,
                    poll_s: float = _AUTOPILOT_WAKE_POLL_S) -> int:
     """StopWake in a session running autopilot: watch the run; on news the agent must act on, print it and exit 2
@@ -2981,6 +3005,7 @@ def autopilot_wake(token: str, session_key: str, session_id: str, total_s: "floa
     claim = _wake_claim(session_id)
     ends = time.monotonic() + total_s
     seen = None
+    seen_lead = None
     failures = 0
     url = gateway_url()
     while True:
@@ -2999,13 +3024,19 @@ def autopilot_wake(token: str, session_key: str, session_id: str, total_s: "floa
             if not check.get("run_id") or status == "stopped":
                 autopilot_wake_release(session_id)  # nothing left to watch; the designer stopped it themselves
                 return 0
-            if seen is not None and now != seen and status in _AUTOPILOT_WAKES_ON:
+            news = seen is not None and now != seen and status in _AUTOPILOT_WAKES_ON
+            # Dec 13 (Eun): a teammate made lead from the live view's room is news too: the chat says whose way it goes on
+            lead_now = _lead_seq(check)
+            lead_moved = seen is not None and lead_now is not None and lead_now != seen_lead
+            if news or lead_moved:
                 if not _wake_still_mine(session_id, claim):
                     return 0
                 autopilot_wake_release(session_id)
-                sys.stderr.write(autopilot_wake_text(check) + "\n")
+                text = "\n".join(t for t in ((autopilot_lead_text(check, with_status=news) if lead_moved else ""),
+                                              (autopilot_wake_text(check) if news else "")) if t)
+                sys.stderr.write(text + "\n")
                 return 2
-            seen = now
+            seen, seen_lead = now, lead_now
         if time.monotonic() + poll_s >= ends:
             if _wake_still_mine(session_id, claim):
                 autopilot_wake_release(session_id)

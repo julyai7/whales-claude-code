@@ -724,6 +724,29 @@ class TestWakeOnSteer:
         code, _ = watch([_check("paused"), _check("running"), done])
         assert code == 2 and "best version is v3" in capsys.readouterr().err
 
+    # Dec 13: the designer makes a teammate lead from the live view's room
+    def test_a_new_lead_wakes_it_to_say_whose_way_the_run_goes_on(self, watch, capsys):
+        led = {**_check("running"), "lead": {"seq": 9, "name": "Elisha", "next": ["Wireframe the structure", "Refine"]}}
+        code, _ = watch([_check("running"), led])
+        err = capsys.readouterr().err
+        assert code == 2 and "made Elisha lead" in err and "Wireframe the structure → Refine" in err
+        assert "Don't call whales_autopilot" in err
+
+    def test_the_lead_it_already_saw_doesnt_wake_it(self, watch, capsys):
+        led = {**_check("running"), "lead": {"seq": 9, "name": "Elisha", "next": []}}
+        code, _ = watch([led] * 4, total_s=3.5)
+        assert code == 0 and capsys.readouterr().err == ""
+
+    def test_no_one_leading_is_said_too(self, watch, capsys):
+        code, _ = watch([_check("running"), {**_check("running"), "lead": {"seq": 3, "name": "", "next": []}}])
+        assert code == 2 and "without a teammate's process" in capsys.readouterr().err
+
+    def test_a_lead_change_with_a_move_waiting_says_both(self, watch, capsys):
+        both = {**_check("waiting_host", message="i2"), "lead": {"seq": 4, "name": "Elisha", "next": []}}
+        code, _ = watch([_check("running"), both])
+        err = capsys.readouterr().err
+        assert code == 2 and "made Elisha lead" in err and "action=next" in err and "Don't call" not in err
+
     def test_a_run_the_designer_stopped_ends_the_watch_quietly(self, watch, capsys):
         code, calls = watch([_check("running"), _check("stopped")])
         assert code == 0 and len(calls) == 2 and capsys.readouterr().err == ""
