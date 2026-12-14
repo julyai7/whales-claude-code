@@ -3181,24 +3181,31 @@ def panel_fallback(session_id: str) -> dict:
                              f"browser): {url}"}
 
 
-def show_live_view(url: str, mode: str, event_name: str, session_id: str = "", asked: bool = False) -> dict:
+def show_live_view(url: str, mode: str, event_name: str, session_id: str = "", asked: bool = False,
+                   offer: bool = False) -> dict:
     """The hook answer that opens `url` the designer's chosen way: the browser is opened here; the side panel is
     opened by the agent with the app's built-in browser, which a hook cannot reach (see panel_fallback).
-    `asked`: the designer chose this themselves (by prompt or command), not the default."""
-    steer = "Tell them in one line that they can watch the run and steer it there (notes, answers, pause, stop)."
+    `asked`: the designer chose this themselves (by prompt or command), not the default. `offer`: the url is a plan
+    card offered before any run (offer_live_view), so there is no run to watch yet."""
+    what = "the offered plan" if offer else "the run's live view"
+    steer = ("Don't describe the opened view separately: the offer in your reply already points to it, and the run "
+             "starts only when the designer says yes." if offer else
+             "Tell them in one line that they can watch the run and steer it there (notes, answers, pause, stop).")
     if mode == "panel":
         panel_requested(session_id, url)
-        told = (f"Open the run's live view in the side panel now: call the built-in browser's preview_start "
+        told = (f"Open {what} in the side panel now: call the built-in browser's preview_start "
                 f"({PANEL_TOOL}, or the same tool with a remote-devices__ prefix, whichever this session has; load "
                 f"it with ToolSearch first if it is deferred) with url=\"{url}\". If no such tool is in this "
                 "session, don't try anything else: the plugin opens it in the designer's browser at the end of "
-                f"this turn. {steer} Mention once that they can say \"open it in my browser\" to move it.")
-        shown = f"Whales autopilot live view: {url}"
+                f"this turn. {steer}" + ("" if offer else " Mention once that they can say \"open it in my browser\" "
+                                          "to move it."))
+        shown = f"Whales {'plan' if offer else 'autopilot live view'}: {url}"
     else:
         opened = mode == "browser" and open_in_browser(url, asked=asked)
-        told = ((f"The run's live view has been opened in the designer's browser ({url})." if opened else
-                 f"Give the designer the run's live view link: {url}") + " " + steer)
-        shown = f"Whales autopilot live view{' (opened in your browser)' if opened else ''}: {url}"
+        told = ((f"{what[0].upper()}{what[1:]} has been opened in the designer's browser ({url})." if opened else
+                 f"Give the designer the link to {what}: {url}") + " " + steer)
+        shown = (f"Whales {'plan' if offer else 'autopilot live view'}"
+                 f"{' (opened in your browser)' if opened else ''}: {url}")
     return {"systemMessage": shown,
             "hookSpecificOutput": {"hookEventName": event_name, "additionalContext": told}}
 
@@ -3229,6 +3236,20 @@ def autopilot_live_view(event: dict, session_id: str) -> dict:
     except OSError:
         return {}
     return show_live_view(url, live_view_mode(), "PostToolUse", session_id)
+
+
+_OFFER_RE = re.compile(r"https://[^\s\"'\\<>]+/autopilot/offer/[A-Za-z0-9._~-]+")
+
+
+def offer_live_view(answer: dict, session_id: str) -> dict:
+    """UserPromptSubmit: the hook server offered a designer's whole process (B-3, or their process move) and sent its
+    plan card's link as ``live_view``: open it now, as a run's live view opens when the run starts, so the plan shows
+    beside the chat without waiting on the reply. Not remembered as the session's live view (no run yet). ``{}``
+    without a well-formed link."""
+    url = answer.get("live_view") if isinstance(answer, dict) else None
+    if not session_id or not isinstance(url, str) or not _OFFER_RE.fullmatch(url.strip()):
+        return {}
+    return show_live_view(url.strip(), live_view_mode(), "UserPromptSubmit", session_id, offer=True)
 
 
 def autopilot_result(event: dict, session_id: str) -> dict:
@@ -3536,6 +3557,10 @@ def main() -> int:
             except Exception:  # noqa: BLE001 — never at the cost of the turn
                 pass
         if args.event == "UserPromptSubmit":
+            try:
+                notice = merge_autopilot(notice, offer_live_view(answer, session_id))
+            except Exception:  # noqa: BLE001 — never at the cost of the turn
+                pass
             try:
                 notice = merge_autopilot(notice, live_view_prompt(event, session_id))
             except Exception:  # noqa: BLE001 — never at the cost of the turn
