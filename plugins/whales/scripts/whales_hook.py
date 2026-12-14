@@ -3181,24 +3181,42 @@ def panel_fallback(session_id: str) -> dict:
                              f"browser): {url}"}
 
 
-def show_live_view(url: str, mode: str, event_name: str, session_id: str = "", asked: bool = False) -> dict:
+# What a live view shows, for the words around it (Dec 14: one canvas for everything): a run (the default), an offer's
+# plan before any run, a council of designers, or one designer's consultation.
+_LIVE_KINDS = {
+    "run": ("the run's live view", "Whales autopilot live view",
+            "Tell them in one line that they can watch the run and steer it there (notes, answers, pause, stop)."),
+    "offer": ("the offered plan", "Whales plan",
+              "Don't describe the opened view separately: the offer in your reply already points to it. Nothing "
+              "runs until the designer says yes; then the same view turns into the run."),
+    "council": ("the council's live view", "Whales council",
+                "Tell them in one line that each designer's answer comes in there, side by side."),
+    "consult": ("the consultation's live view", "Whales consultation",
+                "Tell them in one line that the answer streams in there."),
+}
+
+
+def show_live_view(url: str, mode: str, event_name: str, session_id: str = "", asked: bool = False,
+                   kind: str = "run") -> dict:
     """The hook answer that opens `url` the designer's chosen way: the browser is opened here; the side panel is
     opened by the agent with the app's built-in browser, which a hook cannot reach (see panel_fallback).
-    `asked`: the designer chose this themselves (by prompt or command), not the default."""
-    steer = "Tell them in one line that they can watch the run and steer it there (notes, answers, pause, stop)."
+    `asked`: the designer chose this themselves (by prompt or command), not the default. `kind`: what the view shows
+    (_LIVE_KINDS); only a run's can be moved by asking ("open it in my browser")."""
+    what, label, steer = _LIVE_KINDS.get(kind) or _LIVE_KINDS["run"]
     if mode == "panel":
         panel_requested(session_id, url)
-        told = (f"Open the run's live view in the side panel now: call the built-in browser's preview_start "
+        told = (f"Open {what} in the side panel now: call the built-in browser's preview_start "
                 f"({PANEL_TOOL}, or the same tool with a remote-devices__ prefix, whichever this session has; load "
                 f"it with ToolSearch first if it is deferred) with url=\"{url}\". If no such tool is in this "
                 "session, don't try anything else: the plugin opens it in the designer's browser at the end of "
-                f"this turn. {steer} Mention once that they can say \"open it in my browser\" to move it.")
-        shown = f"Whales autopilot live view: {url}"
+                f"this turn. {steer}" + (" Mention once that they can say \"open it in my browser\" to move it."
+                                         if kind == "run" else ""))
+        shown = f"{label}: {url}"
     else:
         opened = mode == "browser" and open_in_browser(url, asked=asked)
-        told = ((f"The run's live view has been opened in the designer's browser ({url})." if opened else
-                 f"Give the designer the run's live view link: {url}") + " " + steer)
-        shown = f"Whales autopilot live view{' (opened in your browser)' if opened else ''}: {url}"
+        told = ((f"{what[0].upper()}{what[1:]} has been opened in the designer's browser ({url})." if opened else
+                 f"Give the designer the link to {what}: {url}") + " " + steer)
+        shown = f"{label}{' (opened in your browser)' if opened else ''}: {url}"
     return {"systemMessage": shown,
             "hookSpecificOutput": {"hookEventName": event_name, "additionalContext": told}}
 
@@ -3219,16 +3237,46 @@ def autopilot_live_view(event: dict, session_id: str) -> dict:
     rid = _RUN_ID_RE.search(raw)
     run = rid.group(1) if rid else str((event.get("tool_input") or {}).get("run_id") or "")
     remember_live_view(session_id, url, run)
-    key = hashlib.sha1(f"{session_id}|{run or url}".encode()).hexdigest()[:24]
+    if not _shown_once(session_id, run or url):
+        return {}  # this run's live view was already shown in this session (or as the offer it started from)
+    return show_live_view(url, live_view_mode(), "PostToolUse", session_id)
+
+
+_RUN_UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+
+
+def _shown_once(session_id: str, run_or_url: str) -> bool:
+    """Marks this run's live view as shown in this session: True the first time, False after (and on any error)."""
+    key = hashlib.sha1(f"{session_id}|{run_or_url}".encode()).hexdigest()[:24]
     seen = os.path.join(AUTOPILOT_DIR, "watched", key)
     try:
         os.makedirs(os.path.dirname(seen), exist_ok=True)
         os.close(os.open(seen, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
-    except FileExistsError:
-        return {}  # this run's live view was already shown in this session
     except OSError:
+        return False
+    return True
+
+
+def answer_live_view(answer: dict, session_id: str) -> dict:
+    """UserPromptSubmit: the hook server put up a live view this turn (``live_view``, whales' one canvas): a designer's
+    whole process offered (B-3, a process move, an offer of their path), or a council or consultation it started.
+    Open it now, as a run's live view opens when the run starts, so it shows beside the chat without waiting on the
+    reply, and remember it as the session's live view. An offer's yes starts its run on the same row
+    (``live_view_run_id``): that run counts as shown, so its start doesn't open the same view twice. ``{}`` without
+    a well-formed watch link."""
+    if not session_id or not isinstance(answer, dict):
         return {}
-    return show_live_view(url, live_view_mode(), "PostToolUse", session_id)
+    url = str(answer.get("live_view") or "").strip()
+    m = _WATCH_RE.fullmatch(re.sub(r"/council$", "", url))
+    if not m or not url.startswith("https://"):
+        return {}
+    kind = answer.get("live_view_kind") if answer.get("live_view_kind") in _LIVE_KINDS else "offer"
+    run = str(answer.get("live_view_run_id") or "")
+    run = run if _RUN_UUID_RE.fullmatch(run) else ""
+    remember_live_view(session_id, url, run)
+    if not _shown_once(session_id, run or url):
+        return {}
+    return show_live_view(url, live_view_mode(), "UserPromptSubmit", session_id, kind=kind)
 
 
 def autopilot_result(event: dict, session_id: str) -> dict:
@@ -3536,6 +3584,10 @@ def main() -> int:
             except Exception:  # noqa: BLE001 — never at the cost of the turn
                 pass
         if args.event == "UserPromptSubmit":
+            try:
+                notice = merge_autopilot(notice, answer_live_view(answer, session_id))
+            except Exception:  # noqa: BLE001 — never at the cost of the turn
+                pass
             try:
                 notice = merge_autopilot(notice, live_view_prompt(event, session_id))
             except Exception:  # noqa: BLE001 — never at the cost of the turn

@@ -342,6 +342,48 @@ class TestLiveView:
         wh.autopilot_live_view(_answer(), "s1")
         assert opened == [["open", WATCH]]
 
+    OFFER = "https://gw.test/autopilot/watch/eyJ.abc_-1"
+    RUN = "0b5f1a2c-1111-4222-8333-444455556666"
+
+    def test_an_offered_plan_opens_in_the_side_panel_as_the_offer_is_made(self, opened, monkeypatch):
+        # Dec 14 (Eun): B-3 offered a designer's process and nothing rendered: only a run's start opened the pane.
+        # The offer is whales' one canvas now (a proposed run), so it opens like any live view.
+        monkeypatch.setenv("CLAUDE_CODE_ENTRYPOINT", "claude-desktop")
+        out = wh.answer_live_view({"context": "x", "live_view": self.OFFER, "live_view_kind": "offer",
+                                   "live_view_run_id": self.RUN}, "s1")
+        ctx = out["hookSpecificOutput"]["additionalContext"]
+        assert out["hookSpecificOutput"]["hookEventName"] == "UserPromptSubmit" and opened == []
+        assert wh.PANEL_TOOL in ctx and self.OFFER in ctx and "offered plan" in ctx and "says yes" in ctx
+        assert "steer" not in ctx, "no run to steer yet"
+        assert wh.last_live_view("s1")["url"] == self.OFFER, "the session's live view: 'open it in my browser' works"
+
+    def test_the_offers_run_starting_does_not_open_it_again(self, opened):
+        wh.answer_live_view({"live_view": self.OFFER, "live_view_kind": "offer", "live_view_run_id": self.RUN}, "s1")
+        assert opened == [["open", self.OFFER]]
+        started = {"tool_name": "mcp__whales__whales_autopilot",
+                   "tool_response": {"run_id": self.RUN, "watch_url": "https://gw.test/autopilot/watch/new.tok"}}
+        assert wh.autopilot_live_view(started, "s1") == {} and opened == [["open", self.OFFER]]
+        assert wh.last_live_view("s1")["url"] == "https://gw.test/autopilot/watch/new.tok"
+
+    def test_a_council_opens_with_its_own_words(self, opened):
+        url = self.OFFER + "/council"
+        out = wh.answer_live_view({"live_view": url, "live_view_kind": "council"}, "s1")
+        assert opened == [["open", url]] and "Whales council (opened in your browser)" in out["systemMessage"]
+        assert "side by side" in out["hookSpecificOutput"]["additionalContext"]
+        assert wh.answer_live_view({"live_view": url, "live_view_kind": "council"}, "s1") == {}, "once"
+
+    def test_an_offered_plan_opens_in_the_browser_outside_the_app(self, opened):
+        out = wh.answer_live_view({"live_view": self.OFFER}, "s1")
+        assert opened == [["open", self.OFFER]] and "Whales plan (opened in your browser)" in out["systemMessage"]
+
+    def test_no_live_view_or_a_strange_link_opens_nothing(self, opened):
+        assert wh.answer_live_view({"context": "x"}, "s1") == {}
+        assert wh.answer_live_view({"live_view": "https://evil.test/x"}, "s1") == {}
+        assert wh.answer_live_view({"live_view": "http://gw.test/autopilot/watch/abc"}, "s1") == {}
+        assert wh.answer_live_view({"live_view": "https://gw.test/autopilot/offer/abc"}, "s1") == {}
+        assert wh.answer_live_view({"live_view": self.OFFER + "/x"}, "s1") == {}
+        assert wh.answer_live_view({"live_view": self.OFFER}, "") == {} and opened == []
+
     def test_the_side_panel_falls_back_to_the_browser_outside_the_app(self, opened, monkeypatch):
         monkeypatch.setenv("WHALES_LIVE_VIEW", "panel")
         assert wh.live_view_mode() == "browser"
