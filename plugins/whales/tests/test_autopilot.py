@@ -365,6 +365,32 @@ class TestLiveView:
         assert wh.autopilot_live_view(started, "s1") == {} and opened == [["open", self.OFFER]]
         assert wh.last_live_view("s1")["url"] == "https://gw.test/autopilot/watch/new.tok"
 
+    def test_in_the_side_panel_the_offers_yes_opens_the_run_once(self, opened, monkeypatch):
+        # Dec 15 (Eun): the offer's panel opens only if the agent opens it, so the yes opens the run there.
+        monkeypatch.setenv("CLAUDE_CODE_ENTRYPOINT", "claude-desktop")
+        wh.answer_live_view({"live_view": self.OFFER, "live_view_kind": "offer", "live_view_run_id": self.RUN}, "s1")
+        started = {"tool_name": "mcp__whales__whales_autopilot",
+                   "tool_response": {"run_id": self.RUN, "watch_url": "https://gw.test/autopilot/watch/new.tok"}}
+        out = wh.autopilot_live_view(started, "s1")
+        ctx = out["hookSpecificOutput"]["additionalContext"]
+        assert out["hookSpecificOutput"]["hookEventName"] == "PostToolUse" and opened == []
+        assert wh.PANEL_TOOL in ctx and "new.tok" in ctx and "steer" in ctx
+        assert wh.autopilot_live_view(started, "s1") == {}, "not on every later answer"
+
+    def test_the_link_is_always_given_in_the_reply_too(self, opened, monkeypatch):
+        # Dec 15: opened or not, the designer gets the link to open elsewhere or by hand.
+        for entry in ("claude-desktop", ""):
+            monkeypatch.setenv("CLAUDE_CODE_ENTRYPOINT", entry)
+            for kind in ("run", "offer", "consult", "council"):
+                ctx = wh.show_live_view(WATCH, wh.live_view_mode(), "PostToolUse", "s1",
+                                        kind=kind)["hookSpecificOutput"]["additionalContext"]
+                assert "link in your reply as well" in ctx and ctx.rstrip().endswith(WATCH), (entry, kind)
+
+    def test_a_run_without_an_offer_opens_once_in_the_side_panel(self, opened, monkeypatch):
+        monkeypatch.setenv("CLAUDE_CODE_ENTRYPOINT", "claude-desktop")
+        assert wh.autopilot_live_view(_answer(), "s1")
+        assert wh.autopilot_live_view(_answer(), "s1") == {}
+
     def test_a_council_opens_with_its_own_words(self, opened):
         url = self.OFFER + "/council"
         out = wh.answer_live_view({"live_view": url, "live_view_kind": "council"}, "s1")
