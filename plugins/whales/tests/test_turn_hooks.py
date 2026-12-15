@@ -737,3 +737,57 @@ def test_an_edit_event_sends_its_patch(tmp_path):
         assert "+new" in payload["patch"] and "diff --git a/tmp/canvas/a.html" in payload["patch"]
     finally:
         server.close()
+
+
+def _pasted_session(tmp_path, monkeypatch):
+    """A Claude Code session whose pasted screenshots sit in its own images folder (as on macOS: under the temp
+    root's claude-<uid>/<project>/<session>/images)."""
+    import tempfile
+
+    monkeypatch.setattr(wh, "PASTED_DIR", str(tmp_path / "pasted"))
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path / "tmp"))
+    monkeypatch.setattr(wh.os, "getuid", lambda: 4242)
+    images = tmp_path / "tmp" / "claude-4242" / "-Users-x-proj" / "sess-1" / "images"
+    images.mkdir(parents=True)
+    event = {"session_id": "sess-1", "transcript_path": str(tmp_path / "projects" / "-Users-x-proj" / "sess-1.jsonl"),
+             "prompt": "what would Mira do here?"}
+    return images, event
+
+
+def test_a_pasted_screenshot_goes_to_whales_once(tmp_path, monkeypatch):
+    images, event = _pasted_session(tmp_path, monkeypatch)
+    (images / "1.webp").write_bytes(b"RIFF....WEBP")
+    (images / "notes.txt").write_text("not an image")
+    uploads = []
+    monkeypatch.setattr(wh, "_upload_screenshot", lambda token, raw, media, timeout=0: (
+        uploads.append((raw, media)), "a" * 32)[1])
+    assert wh.prompt_screenshots(event, "tok", "cc:sess-1") == [
+        {"kind": "image", "source_id": "a" * 32, "name": "1.webp"}]
+    assert uploads == [(b"RIFF....WEBP", "image/webp")]
+    # The next prompt has nothing new: the same screenshot is never sent twice.
+    assert wh.prompt_screenshots(event, "tok", "cc:sess-1") == []
+    (images / "2.png").write_bytes(b"\x89PNG")
+    assert [a["name"] for a in wh.prompt_screenshots(event, "tok", "cc:sess-1")] == ["2.png"]
+
+
+def test_a_screenshot_the_prompt_names_is_sent_and_a_failed_upload_sends_nothing(tmp_path, monkeypatch):
+    _, event = _pasted_session(tmp_path, monkeypatch)
+    shot = tmp_path / "elsewhere.png"
+    shot.write_bytes(b"\x89PNG")
+    event["prompt"] = f"look [Image: source: {shot}] here"
+    monkeypatch.setattr(wh, "_upload_screenshot", lambda *a, **k: None)
+    assert wh.prompt_screenshots(event, "tok", "cc:sess-1") == []
+    monkeypatch.setattr(wh, "_upload_screenshot", lambda *a, **k: "b" * 32)
+    assert wh.prompt_screenshots(event, "tok", "cc:sess-1") == []   # marked sent once tried
+
+
+def test_the_prompt_carries_its_pasted_screenshots(tmp_path, monkeypatch):
+    images, event = _pasted_session(tmp_path, monkeypatch)
+    (images / "1.png").write_bytes(b"\x89PNG")
+    monkeypatch.setattr(wh, "_upload_screenshot", lambda *a, **k: "c" * 32)
+    monkeypatch.setattr(wh, "TURNS_DIR", str(tmp_path / "turns"))
+    sent = []
+    monkeypatch.setattr(wh, "turn_event", lambda url, token, kind, body, deadline: (sent.append(body), {})[1])
+    monkeypatch.setattr(wh, "turn_git", lambda folder, git: {})
+    wh._turn_call("UserPromptSubmit", event, "tok", "cc:sess-1", str(tmp_path), {})
+    assert sent[0]["payload"]["attachments"] == [{"kind": "image", "source_id": "c" * 32, "name": "1.png"}]

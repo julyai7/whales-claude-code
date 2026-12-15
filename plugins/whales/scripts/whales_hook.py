@@ -2387,12 +2387,12 @@ _UPLOAD_MAX_BYTES = 10 * 1024 * 1024
 _UPLOAD_SECONDS = 40
 
 
-def _upload_screenshot(token: str, content: bytes, media_type: str):
+def _upload_screenshot(token: str, content: bytes, media_type: str, timeout: float = 0):
     """Upload one screenshot to whales; its ``source_id``, or None (the turn goes on without it)."""
     request = urllib.request.Request(f"{gateway_url()}/critique-sources/", data=content, method="POST", headers={
         "Authorization": f"Bearer {token}", "Content-Type": media_type})
     try:
-        with urllib.request.urlopen(request, timeout=_UPLOAD_SECONDS) as response:
+        with urllib.request.urlopen(request, timeout=timeout or _UPLOAD_SECONDS) as response:
             answer = json.loads(response.read() or b"{}")
     except (urllib.error.URLError, OSError, TimeoutError, ValueError):
         return None
@@ -2580,6 +2580,9 @@ def _turn_call(hook_event: str, event: dict, token: str, session_key: str, folde
         prompt = prompt_user_text(event.get("prompt")) or str(event.get("prompt") or "")
         body["event_id"] = prompt_event_id(session_key, prompt, event.get("transcript_path") or "")
         body["payload"] = {"prompt": prompt}
+        shots = prompt_screenshots(event, token, session_key)
+        if shots:
+            body["payload"]["attachments"] = shots
         mark_turn_start(session_key, event.get("transcript_path") or "")
         return turn_event(gateway_url(), token, "prompt", body, TURN_DEADLINES["prompt"])
     body["payload"] = {"reply": str(event.get("last_assistant_message") or "")[:20_000],
@@ -2590,6 +2593,93 @@ def _turn_call(hook_event: str, event: dict, token: str, session_key: str, folde
         # Contract B's hint: whales reads the run itself and goes by this only when it can't.
         body["payload"]["autopilot_turn"] = hint
     return turn_event(gateway_url(), token, "stop", body, TURN_DEADLINES["stop"])
+
+
+# Screenshots pasted into a prompt (Dec 15, Eun: "the screenshot never reached whales"). Claude Code keeps each one
+# as a file in the session's own folder, <tmp>/claude-<uid>/<project>/<session>/images/N.<ext>, and may name it in the
+# prompt as "[Image: source: <path>]". Only a Read of an image file used to reach whales, so a pasted screenshot never
+# did and a consultation started on no screen.
+_PASTED_IMAGE = re.compile(r"\[Image: source: ([^\]\n]+)\]")
+_MAX_PASTED = 3
+# All of a prompt's uploads together: the prompt hook has 30 s and whales' answer needs most of it.
+_PASTED_BUDGET_S = 8.0
+PASTED_DIR = os.path.join(CONFIG_DIR, "pasted")
+
+
+def _pasted_dirs(event: dict) -> list:
+    """The session's images folder under each temp root Claude Code uses (it is under /private/tmp on macOS, not
+    $TMPDIR). The project folder's name is the transcript's: ~/.claude/projects/<project>/<session>.jsonl."""
+    import tempfile
+
+    session = str(event.get("session_id") or "")
+    transcript = str(event.get("transcript_path") or "")
+    project = os.path.basename(os.path.dirname(transcript)) if transcript else ""
+    if not session or not project or not re.fullmatch(r"[A-Za-z0-9_.-]+", session):
+        return []
+    uid = os.getuid() if hasattr(os, "getuid") else 0
+    roots = dict.fromkeys([f"/private/tmp/claude-{uid}", f"/tmp/claude-{uid}",
+                           os.path.join(tempfile.gettempdir(), f"claude-{uid}")])
+    return [os.path.join(r, project, session, "images") for r in roots]
+
+
+def _pasted_state(session_key: str) -> str:
+    return os.path.join(PASTED_DIR, re.sub(r"[^A-Za-z0-9_.-]", "_", session_key) + ".json")
+
+
+def new_pasted_images(event: dict, session_key: str) -> list:
+    """Image files pasted since the last prompt, oldest first: those the prompt names, then any new in the session's
+    images folder. Each is marked sent (by path and size), so a screenshot goes to whales once."""
+    try:
+        with open(_pasted_state(session_key), encoding="utf-8") as fh:
+            sent = set(json.load(fh))
+    except (OSError, ValueError, TypeError):
+        sent = set()
+    named = [m.strip() for m in _PASTED_IMAGE.findall(str(event.get("prompt") or ""))]
+    found = []
+    for folder in _pasted_dirs(event):
+        try:
+            names = os.listdir(folder)
+        except OSError:
+            continue
+        found += sorted((os.path.join(folder, n) for n in names), key=lambda p: os.path.getmtime(p))
+    out = []
+    for path in dict.fromkeys(named + found):
+        if os.path.splitext(path)[1].lower() not in _IMAGE_EXT or not os.path.isfile(path):
+            continue
+        key = f"{os.path.realpath(path)}:{os.path.getsize(path)}"
+        if key in sent:
+            continue
+        sent.add(key)
+        out.append(path)
+    if out:
+        try:
+            os.makedirs(PASTED_DIR, exist_ok=True)
+            with open(_pasted_state(session_key), "w", encoding="utf-8") as fh:
+                json.dump(sorted(sent)[-200:], fh)
+        except OSError:
+            pass
+    return out[-_MAX_PASTED:]
+
+
+def prompt_screenshots(event: dict, token: str, session_key: str) -> list:
+    """The prompt's pasted screenshots as attachments for whales, each uploaded and sent by its ``source_id`` (kept
+    by whales, so a later turn's consultation can still use it). Never raises; [] when there are none."""
+    out = []
+    until = time.monotonic() + _PASTED_BUDGET_S
+    try:
+        for path in new_pasted_images(event, session_key):
+            left = until - time.monotonic()
+            if left < 1 or os.path.getsize(path) > _UPLOAD_MAX_BYTES:
+                continue
+            with open(path, "rb") as fh:
+                raw = fh.read()
+            # A prompt waits on this: kept short, so a slow upload costs the screenshot, never the turn.
+            source_id = _upload_screenshot(token, raw, _IMAGE_EXT[os.path.splitext(path)[1].lower()], timeout=left)
+            if source_id:
+                out.append({"kind": "image", "source_id": source_id, "name": os.path.basename(path)})
+    except Exception:  # noqa: BLE001 — a screenshot that can't be sent never blocks the prompt
+        pass
+    return out
 
 
 def image_read(event: dict, token: str, session_key: str, folder: str) -> dict:
