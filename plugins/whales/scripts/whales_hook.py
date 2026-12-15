@@ -2731,7 +2731,17 @@ def question_answered(event: dict, token: str, session_key: str, folder: str) ->
             "event_id": f"question:{event.get('tool_use_id') or ''}",
             "payload": {"questions": questions, "answers": answers}}
     answer = turn_event(gateway_url(), token, "question_answered", body, TURN_DEADLINES["question"])
-    return merge_turn_answer({}, answer, "PostToolUse") if answer else {}
+    if not answer:
+        return {}
+    out = merge_turn_answer({}, answer, "PostToolUse")
+    # Dec 15 (Eun): an answer can start what a typed prompt would (a consultation, a council, an offered plan); its
+    # live view opens the same way, or a yes in the widget left the pane shut.
+    session_id = str(event.get("session_id") or "")
+    try:
+        out = merge_autopilot(out, answer_live_view(answer, session_id, "PostToolUse"))
+    except Exception:  # noqa: BLE001 — never at the cost of the answer
+        pass
+    return out
 
 
 # How long the wake-up keeps waiting in all (several requests, each at most TURN_DEADLINES["wake"]); hooks.json's
@@ -3430,9 +3440,15 @@ def autopilot_live_view(event: dict, session_id: str) -> dict:
     rid = _RUN_ID_RE.search(raw)
     run = rid.group(1) if rid else str((event.get("tool_input") or {}).get("run_id") or "")
     remember_live_view(session_id, url, run)
-    if not _shown_once(session_id, run or url):
-        return {}  # this run's live view was already shown in this session (or as the offer it started from)
-    return show_live_view(url, live_view_mode(), "PostToolUse", session_id)
+    first = _shown_once(session_id, run or url)
+    started = _shown_once(session_id, f"started|{run or url}")
+    mode = live_view_mode()
+    # Dec 15 (Eun): this run's view was already shown as the offer it started from. In the browser that tab is still
+    # there and turns into the run, so nothing opens twice. In the desktop app's side panel the offer opened only if
+    # the agent opened it (it can skip that while asking the question), so the designer's yes opens it there, once.
+    if not first and not (started and mode == "panel"):
+        return {}
+    return show_live_view(url, mode, "PostToolUse", session_id)
 
 
 _RUN_UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
@@ -3450,7 +3466,7 @@ def _shown_once(session_id: str, run_or_url: str) -> bool:
     return True
 
 
-def answer_live_view(answer: dict, session_id: str) -> dict:
+def answer_live_view(answer: dict, session_id: str, event_name: str = "UserPromptSubmit") -> dict:
     """UserPromptSubmit: the hook server put up a live view this turn (``live_view``, whales' one canvas): a designer's
     whole process offered (B-3, a process move, an offer of their path), or a council or consultation it started.
     Open it now, as a run's live view opens when the run starts, so it shows beside the chat without waiting on the
@@ -3469,7 +3485,7 @@ def answer_live_view(answer: dict, session_id: str) -> dict:
     remember_live_view(session_id, url, run)
     if not _shown_once(session_id, run or url):
         return {}
-    return show_live_view(url, live_view_mode(), "UserPromptSubmit", session_id, kind=kind)
+    return show_live_view(url, live_view_mode(), event_name, session_id, kind=kind)
 
 
 def autopilot_result(event: dict, session_id: str) -> dict:

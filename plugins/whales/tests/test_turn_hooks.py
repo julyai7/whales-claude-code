@@ -530,6 +530,25 @@ def test_widget_answers_fall_back_to_the_tool_input_and_the_answer_keys(monkeypa
     assert sent[0][0] == "question_answered" and sent[0][1]["payload"] == {"questions": ["Q?"], "answers": {"Q?": "A"}}
 
 
+def test_a_widget_answer_that_starts_a_consultation_opens_its_live_view(monkeypatch, tmp_path):
+    # Dec 15 (Eun): a yes in the widget started a consultation, and its live view never opened.
+    watch = "https://gw.test/autopilot/watch/eyJ.abc_-1"
+    monkeypatch.setattr(wh, "turn_event", lambda *a: {"context": "Asked Ruolan.", "live_view": watch,
+                                                      "live_view_kind": "consult"})
+    monkeypatch.setattr(wh, "AUTOPILOT_DIR", str(tmp_path / "autopilot"))
+    monkeypatch.setattr(wh, "LIVE_PREF", str(tmp_path / "live_view"))
+    for k in ("SSH_CONNECTION", "SSH_TTY", "WHALES_AUTOPILOT_OPEN", "WHALES_LIVE_VIEW"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("CLAUDE_CODE_ENTRYPOINT", "claude-desktop")
+    event = {"session_id": "s1", "tool_use_id": "t", "tool_input": {"answers": {"Proceed?": "Yes"}}}
+    out = wh.question_answered(event, "tok", "cc:s1", "")
+    ctx = out["hookSpecificOutput"]["additionalContext"]
+    assert out["hookSpecificOutput"]["hookEventName"] == "PostToolUse"
+    assert ctx.startswith("Asked Ruolan.") and wh.PANEL_TOOL in ctx and watch in ctx
+    assert wh.question_answered(event, "tok", "cc:s1", "")["hookSpecificOutput"]["additionalContext"] == \
+        "Asked Ruolan.", "once per view"
+
+
 def test_hooks_json_sends_widget_answers_after_the_tool():
     hooks = json.loads((HOOK.parents[1] / "hooks" / "hooks.json").read_text())["hooks"]
     entry = [e for e in hooks["PostToolUse"] if e.get("matcher") == "AskUserQuestion"]
