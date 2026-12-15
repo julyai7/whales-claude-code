@@ -424,6 +424,20 @@ def test_a_prompt_during_the_wait_stops_the_wake_up_from_firing_mid_turn(monkeyp
     monkeypatch.setattr(wh, "turn_event", answer)
     assert wh.stop_wake("t", "cc:1", "") == 0
     assert capsys.readouterr().err == ""
+    # The server marked it sent: kept for that turn's Stop (a block Claude relays) ...
+    out = wh.deliver_missed_wake({}, "cc:1", "Stop")
+    assert out == {"decision": "block", "reason": "whales finished: call whales(ref=\"cb_1\")"}
+    assert wh.take_missed_wake("cc:1") == "", "given once"
+
+
+def test_a_kept_wake_answer_waits_while_whales_blocks_the_stop_then_goes_with_the_next_prompt():
+    wh.keep_missed_wake("cc:2", "whales: Tamsin's answer is in")
+    blocked = {"decision": "block", "reason": "whales: check the design"}
+    assert wh.deliver_missed_wake(dict(blocked), "cc:2", "Stop") == blocked
+    out = wh.deliver_missed_wake({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit",
+                                                         "additionalContext": "brief"}}, "cc:2", "UserPromptSubmit")
+    assert out["hookSpecificOutput"]["additionalContext"] == "brief\n\nwhales: Tamsin's answer is in"
+    assert wh.deliver_missed_wake({}, "cc:2", "Stop") == {}
 
 
 def test_a_newer_wake_up_takes_over_from_an_older_one(monkeypatch, capsys):

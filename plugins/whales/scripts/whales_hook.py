@@ -2674,6 +2674,50 @@ def _stopwake_mine(session_key: str, claim: str) -> bool:
     return _read_json(_stopwake_path(session_key), {}).get("claim") == claim
 
 
+# A wake-up's answer that arrived after the designer's next prompt took over: the server has marked it sent, so it
+# is kept here and given to the next hook that can carry it (that turn's Stop, else the next prompt).
+def _stopwake_missed_path(session_key: str) -> str:
+    return _stopwake_path(session_key)[:-len(".json")] + ".missed.txt"
+
+
+def keep_missed_wake(session_key: str, context: str) -> None:
+    try:
+        os.makedirs(STOPWAKE_DIR, exist_ok=True)
+        with open(_stopwake_missed_path(session_key), "a", encoding="utf-8") as f:
+            f.write(context.strip() + "\n\n")
+    except OSError:
+        pass
+
+
+def take_missed_wake(session_key: str) -> str:
+    """The kept answers, removed; "" when none."""
+    path = _stopwake_missed_path(session_key)
+    try:
+        with open(path, encoding="utf-8") as f:
+            text = f.read().strip()
+        os.remove(path)
+        return text
+    except OSError:
+        return ""
+
+
+def deliver_missed_wake(out: dict, session_key: str, hook_event_name: str) -> dict:
+    """A kept wake-up answer, into this hook's output: at Stop a block (Claude goes on and relays it) unless whales
+    already blocks there (then it waits for the next prompt); at a prompt, added context."""
+    if hook_event_name == "Stop" and out.get("decision") == "block":
+        return out
+    missed = take_missed_wake(session_key)
+    if not missed:
+        return out
+    if hook_event_name == "Stop":
+        out["decision"], out["reason"] = "block", missed
+    else:
+        spec = out.setdefault("hookSpecificOutput", {"hookEventName": hook_event_name})
+        spec["hookEventName"] = hook_event_name
+        spec["additionalContext"] = "\n\n".join(t for t in (spec.get("additionalContext"), missed) if t)
+    return out
+
+
 def stop_wake(token: str, session_key: str, folder: str, total_s: float = WAKE_TOTAL_S) -> int:
     """Wait on whales for this session's background work (its jobs, and a consultation waiting on the designer); when
     one finishes, print it and exit 2 (Claude Code wakes Claude with it, even when the session is idle). What keeps it
@@ -2710,7 +2754,10 @@ def stop_wake(token: str, session_key: str, folder: str, total_s: float = WAKE_T
         context = answer.get("context") if isinstance(answer, dict) else None
         if isinstance(context, str) and context.strip():
             if not _stopwake_mine(session_key, claim):
-                return 0  # a turn started (or a newer wake-up took over) while this one waited: never wake mid-turn
+                # a turn started (or a newer wake-up took over) while this one waited: never wake mid-turn. The server
+                # has marked the answer sent, so it is kept for that turn's Stop or the next prompt.
+                keep_missed_wake(session_key, context)
+                return 0
             stop_wake_release(session_key)
             sys.stderr.write(context.strip() + "\n")
             return 2
@@ -3659,6 +3706,11 @@ def main() -> int:
                 pass
             try:
                 notice = merge_autopilot(notice, live_view_prompt(event, session_id))
+            except Exception:  # noqa: BLE001 — never at the cost of the turn
+                pass
+        if session_id:
+            try:
+                notice = deliver_missed_wake(notice, f"{prefix}:{session_id}", args.event)
             except Exception:  # noqa: BLE001 — never at the cost of the turn
                 pass
         if notice:
