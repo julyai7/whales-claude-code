@@ -3091,12 +3091,9 @@ def autopilot_output(event_name: str, event: dict, session_id: str, prefix: str,
                "reason": f"Whales autopilot run {run_id} has a move waiting. Call whales_autopilot with "
                          "action=next (follow the whales-autopilot skill)."}
     if event_name == "UserPromptSubmit" and check.get("waiting_person") and not server_routed:
-        lines = [f"Whales autopilot run {run_id} is waiting on the designer:"]
-        for q in check.get("questions") or []:
-            if isinstance(q, dict) and q.get("question"):
-                lines.append(f"- {q['question']}")
+        lines = [f"Whales autopilot run {run_id} is waiting on the designer:", *_run_question_lines(check)]
         lines.append("If this message answers them, answer with whales_autopilot steer kind=answer "
-                     "(one call per question, their words as text); otherwise ask them.")
+                     f"(one call per question, their words as text); otherwise ask them. {_ASK_RUN_QUESTIONS}")
         out = {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit",
                                       "additionalContext": "\n".join(lines)}}
     _marker_update(session_id, run_id=run_id, blocks=blocks)
@@ -3161,14 +3158,36 @@ def autopilot_wake_text(check: dict) -> str:
         return (f"{head} It has a move waiting for you: call whales_autopilot with action=next and run_id {run_id} "
                 "(no result), and follow the whales-autopilot skill.")
     if status == "waiting_person":
-        lines = [f"{head} It is waiting on the designer:"]
-        lines += [f"- {q['question']}" for q in (check.get("questions") or [])
-                  if isinstance(q, dict) and q.get("question")]
-        lines.append("Ask them here, in one short message (they can also answer in the live view). Send each "
+        lines = [f"{head} It is waiting on the designer:", *_run_question_lines(check)]
+        lines.append(f"Ask them here (they can also answer in the live view). {_ASK_RUN_QUESTIONS} Send each "
                      "answer with whales_autopilot steer kind=answer (the question, their words as text), then "
                      f"call next with run_id {run_id}.")
         return "\n".join(lines)
     return f"{head} {check.get('message') or ''}".strip()
+
+
+# Dec 15 (Eun): a run's questions, its check-ins every 15 minutes among them ("Go on" / "Stop here"), are asked in
+# Claude's question box with their own buttons, not as a line of chat.
+_ASK_RUN_QUESTIONS = ("Ask them with the AskUserQuestion tool if you have it: each question exactly as written, its "
+                      "options as the buttons in that order (a question with none: \"Yes\" and \"No\" only when it "
+                      "asks yes or no, else no buttons); say a question's say_first line before it. Without that "
+                      "tool, in one short message. Add no questions of your own.")
+
+
+def _run_question_lines(check: dict) -> list:
+    """The run's open questions, each with what to say first and its options, for the agent to ask."""
+    lines = []
+    for q in check.get("questions") or []:
+        if not isinstance(q, dict) or not q.get("question"):
+            continue
+        lines.append(f"- {q['question']}")
+        if q.get("say_first"):
+            lines.append(f"  say_first: {q['say_first']}")
+        opts = [str(o.get("label") if isinstance(o, dict) else o) for o in (q.get("options") or [])]
+        opts = [o for o in opts if o and o != "None"]
+        if opts:
+            lines.append("  options: " + ", ".join(f'"{o}"' for o in opts))
+    return lines
 
 
 def autopilot_wake(token: str, session_key: str, session_id: str, total_s: "float | None" = None,

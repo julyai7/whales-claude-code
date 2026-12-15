@@ -181,7 +181,7 @@ class TestUserPromptSubmit:
         ctx = out["hookSpecificOutput"]["additionalContext"]
         assert out["hookSpecificOutput"]["hookEventName"] == "UserPromptSubmit"
         assert "r9" in ctx and "Who signs off refunds?" in ctx and "Is mobile in scope?" in ctx
-        assert "whales_autopilot steer kind=answer" in ctx
+        assert "whales_autopilot steer kind=answer" in ctx and "AskUserQuestion" in ctx
 
     def test_a_prompt_never_blocks(self, gw):
         _mark()
@@ -786,6 +786,18 @@ class TestWakeOnSteer:
         code, _ = watch([_check("running"), _check("waiting_person", questions=["Who approves?", "Which plan?"])])
         err = capsys.readouterr().err
         assert code == 2 and "- Who approves?" in err and "- Which plan?" in err and "steer kind=answer" in err
+
+    def test_a_check_in_is_asked_in_the_question_box_with_its_buttons(self, watch, capsys):
+        """Dec 15 (Eun): the run's check-in every 15 minutes comes up in Claude's question box, not as chat."""
+        gate = _check("waiting_person")
+        gate["questions"] = [{"question": "Maya would go on to Hi-fi next (about 9 min). Go on, or stop here?",
+                              "say_first": "I, as a host, can't see payouts.",
+                              "options": ["Go on (~9 min)", "Run the rest without stopping", "Stop here"]}]
+        code, _ = watch([_check("running"), gate])
+        err = capsys.readouterr().err
+        assert code == 2 and "AskUserQuestion" in err
+        assert 'options: "Go on (~9 min)", "Run the rest without stopping", "Stop here"' in err
+        assert "say_first: I, as a host, can't see payouts." in err
 
     def test_resuming_to_the_end_wakes_it_to_show_the_result(self, watch, capsys):
         done = _check("done", message="The run is done; the best version is v3. Show the designer the result.")
