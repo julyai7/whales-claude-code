@@ -97,6 +97,17 @@
         ]
       },
       {
+        "matcher": "AskUserQuestion",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "${CLAUDE_PLUGIN_ROOT}/scripts/whales_hook.py",
+            "args": ["--event", "QuestionAnswered"],
+            "timeout": 20
+          }
+        ]
+      },
+      {
         "matcher": "Read",
         "hooks": [
           {
