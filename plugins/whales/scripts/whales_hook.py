@@ -3420,6 +3420,10 @@ def show_live_view(url: str, mode: str, event_name: str, session_id: str = "", a
         told = ((f"{what[0].upper()}{what[1:]} has been opened in the designer's browser ({url})." if opened else
                  f"Give the designer the link to {what}: {url}") + " " + steer)
         shown = f"{label}{' (opened in your browser)' if opened else ''}: {url}"
+    # Dec 15: the link is always in the reply too, opened or not, so the designer can open it elsewhere (another
+    # browser, the other place) or by hand when the opening failed.
+    told += (f" Give the designer its link in your reply as well, once, on its own line, unless your reply already "
+             f"does, so they can open it elsewhere or by hand if it didn't open: {url}")
     return {"systemMessage": shown,
             "hookSpecificOutput": {"hookEventName": event_name, "additionalContext": told}}
 

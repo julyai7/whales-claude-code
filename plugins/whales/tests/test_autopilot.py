@@ -377,6 +377,15 @@ class TestLiveView:
         assert wh.PANEL_TOOL in ctx and "new.tok" in ctx and "steer" in ctx
         assert wh.autopilot_live_view(started, "s1") == {}, "not on every later answer"
 
+    def test_the_link_is_always_given_in_the_reply_too(self, opened, monkeypatch):
+        # Dec 15: opened or not, the designer gets the link to open elsewhere or by hand.
+        for entry in ("claude-desktop", ""):
+            monkeypatch.setenv("CLAUDE_CODE_ENTRYPOINT", entry)
+            for kind in ("run", "offer", "consult", "council"):
+                ctx = wh.show_live_view(WATCH, wh.live_view_mode(), "PostToolUse", "s1",
+                                        kind=kind)["hookSpecificOutput"]["additionalContext"]
+                assert "link in your reply as well" in ctx and ctx.rstrip().endswith(WATCH), (entry, kind)
+
     def test_a_run_without_an_offer_opens_once_in_the_side_panel(self, opened, monkeypatch):
         monkeypatch.setenv("CLAUDE_CODE_ENTRYPOINT", "claude-desktop")
         assert wh.autopilot_live_view(_answer(), "s1")
