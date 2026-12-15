@@ -35,8 +35,8 @@ Read `status`, relay `summary` to the designer in a sentence, then:
 | status | do |
 | --- | --- |
 | `waiting_host` | carry out `instruction` (below), then `action=next` with the HostResult |
-| `working` / `running` | call `action=next` again with only `run_id` |
-| `waiting_person` | ask the designer each of `questions` (say what whales assumed, if given). Pass each answer with `action=steer`, `kind=answer`, `question`, `text` = their words exactly. Then `action=next` |
+| `working` / `running` | if it has `questions`, ask them the same way as below (the run goes on with its guess meanwhile); then call `action=next` again with only `run_id` |
+| `waiting_person` | the run is stopped until they answer. Ask each of `questions` with the AskUserQuestion tool (its `options` as the buttons, what whales assumed first); without that tool, in one short message. Pass each answer with `action=steer`, `kind=answer`, `question`, `text` = their words exactly. Then `action=next` |
 | `paused` | tell the designer; resume only when they say so (`steer kind=resume`) |
 | `done` | report the best version (`best.tag`, `best.commit_sha`) and the branch; stop |
 | `failed` / `stopped` | say so plainly with `message`; stop |

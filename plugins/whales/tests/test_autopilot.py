@@ -787,6 +787,38 @@ class TestWakeOnSteer:
         err = capsys.readouterr().err
         assert code == 2 and "- Who approves?" in err and "- Which plan?" in err and "steer kind=answer" in err
 
+    def test_questions_are_asked_as_buttons_with_their_options(self, watch, capsys):
+        q = {"question": "Which wireframe?", "question_id": "q1", "options": ["Option A", "Option B"], "assumed": "Option B"}
+        code, _ = watch([_check("running"), {**_check("waiting_person"), "questions": [q]}])
+        err = capsys.readouterr().err
+        assert code == 2 and "AskUserQuestion" in err and "goes no further" in err
+        assert "[question_id: q1] [options: Option A / Option B] [assumes: Option B]" in err
+
+    def test_a_question_raised_while_the_agent_was_finishing_wakes_it_on_the_first_check(self, watch, capsys):
+        _mark(run_id="r1", asked=["Who is it for?"])
+        code, calls = watch([_check("waiting_person", questions=["Which wireframe?"])])
+        assert code == 2 and len(calls) == 1 and "- Which wireframe?" in capsys.readouterr().err
+        assert json.loads(Path(wh._autopilot_marker("s1")).read_text())["asked"] == ["Who is it for?", "Which wireframe?"]
+
+    def test_a_question_already_asked_never_wakes_it_again(self, watch, capsys):
+        _mark(run_id="r1", asked=["Which wireframe?"])
+        same = _check("waiting_person", questions=["Which wireframe?"])
+        code, _ = watch([_check("running", questions=["Which wireframe?"]), same, same], total_s=2.5)
+        assert code == 0 and capsys.readouterr().err == ""
+
+    def test_a_question_the_run_goes_on_past_still_reaches_chat(self, watch, capsys):
+        _mark(run_id="r1", asked=[])
+        code, _ = watch([_check("running"), _check("running", questions=["Which cancel rule is current?"])])
+        err = capsys.readouterr().err
+        assert code == 2 and "- Which cancel rule is current?" in err and "goes on with its guess" in err
+
+    def test_the_questions_in_an_answer_count_as_given(self, gw):
+        _mark(run_id="r1")
+        reply = {"run_id": "r1", "status": "working", "questions": [{"question_id": "q1", "question": "Who?"}]}
+        wh.note_autopilot_instruction({"tool_name": "mcp__plugin_whales_whales__whales_autopilot",
+                                       "tool_response": [{"type": "text", "text": json.dumps(reply)}]}, "s1")
+        assert json.loads(Path(wh._autopilot_marker("s1")).read_text())["asked"] == ["q1"]
+
     def test_resuming_to_the_end_wakes_it_to_show_the_result(self, watch, capsys):
         done = _check("done", message="The run is done; the best version is v3. Show the designer the result.")
         code, _ = watch([_check("paused"), _check("running"), done])
