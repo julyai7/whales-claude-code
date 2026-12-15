@@ -105,6 +105,20 @@ class TestOnlyAutopilotSessionsCheck:
                                        "tool_input": {"action": "next"}}, "cc")
         assert out["hookSpecificOutput"]["updatedInput"] == {"action": "next", "client_session_id": "cc:s1"}
 
+    @pytest.mark.parametrize("tool_input", [{"action": "next"}, {"action": "next", "client_session_id": "none"},
+                                            {"action": "next", "client_session_id": "cc:s1"}])
+    def test_in_auto_mode_the_call_is_never_changed(self, tool_input):
+        """JUL-1272: auto mode reviews the input Claude wrote and refuses the call when a hook changes it, so the hook
+        leaves it alone there, and never approves it on the designer's behalf."""
+        out = wh.session_id_injection({"tool_name": "mcp__whales__whales_autopilot", "session_id": "s1",
+                                       "permission_mode": "auto", "tool_input": tool_input}, "cc")
+        assert out is None
+        for mode in ("default", "acceptEdits", "plan", None):
+            out = wh.session_id_injection({"tool_name": "mcp__whales__whales_autopilot", "session_id": "s1",
+                                           "permission_mode": mode, "tool_input": tool_input}, "cc")
+            assert out is None or (out["hookSpecificOutput"]["updatedInput"]["client_session_id"] == "cc:s1"
+                                   and "permissionDecision" not in out["hookSpecificOutput"])
+
 
 class TestStop:
     def test_a_waiting_move_blocks_the_stop(self, gw):
@@ -788,7 +802,7 @@ class TestWakeOnSteer:
         assert code == 2 and "- Who approves?" in err and "- Which plan?" in err and "steer kind=answer" in err
 
     def test_a_check_in_is_asked_in_the_question_box_with_its_buttons(self, watch, capsys):
-        """Dec 15 (Eun): the run's check-in every 15 minutes comes up in Claude's question box, not as chat."""
+        """Dec 15 (Eun): the run's check-in every 5 minutes comes up in Claude's question box, not as chat."""
         gate = _check("waiting_person")
         gate["questions"] = [{"question": "Maya would go on to Hi-fi next (about 9 min). Go on, or stop here?",
                               "say_first": "I, as a host, can't see payouts.",

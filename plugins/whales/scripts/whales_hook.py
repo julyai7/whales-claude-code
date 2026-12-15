@@ -1720,7 +1720,15 @@ def session_id_injection(event: dict, prefix: str):
     every original argument is echoed back. ``permissionDecision`` is left out
     on purpose — setting it would override the designer's own allow/ask rules
     for these tools, which is not this hook's business.
+
+    Never in auto mode (JUL-1272): auto mode reviews the input Claude wrote, and Claude Code refuses the call when a
+    hook changes it afterwards ("a hook changed this call's input after auto mode reviewed it"), so whales was
+    blocked. The gateway now marks ``client_session_id`` required, so Claude fills it in itself; in auto mode the
+    call goes as Claude wrote it. Approving it here instead (``permissionDecision: allow``) would skip the designer's
+    auto mode check on every whales call.
     """
+    if event.get("permission_mode") == "auto":
+        return None
     tool = event.get("tool_name") or ""
     tool_input = event.get("tool_input")
     session_id = event.get("session_id") or ""
@@ -3166,7 +3174,7 @@ def autopilot_wake_text(check: dict) -> str:
     return f"{head} {check.get('message') or ''}".strip()
 
 
-# Dec 15 (Eun): a run's questions, its check-ins every 15 minutes among them ("Go on" / "Stop here"), are asked in
+# Dec 15 (Eun): a run's questions, its check-ins every 5 minutes among them ("Go on" / "Stop here"), are asked in
 # Claude's question box with their own buttons, not as a line of chat.
 _ASK_RUN_QUESTIONS = ("Ask them with the AskUserQuestion tool if you have it: each question exactly as written, its "
                       "options as the buttons in that order (a question with none: \"Yes\" and \"No\" only when it "
