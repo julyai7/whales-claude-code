@@ -2105,7 +2105,8 @@ def restart_notice(session_id: str):
 # Stop waits longest: the server grades the turn there (one model call, a few seconds to ~30s).
 # Stop also waits on a running design check (up to ~2.5 minutes) before it grades; the wake-up waits on any job the
 # session has running. hooks.json gives each hook a little more than its deadline.
-TURN_DEADLINES = {"session_start": 6.0, "prompt": 25.0, "edit": 1.0, "image": 6.0, "stop": 200.0, "wake": 230.0}
+TURN_DEADLINES = {"session_start": 6.0, "prompt": 25.0, "edit": 1.0, "image": 6.0, "question": 15.0, "stop": 200.0,
+                  "wake": 230.0}
 # Only files under this folder may be written from the server's answer.
 TURN_DIR = ".whales"
 # Token and style files a repo map lists, relative to the repo root.
@@ -2625,41 +2626,96 @@ def image_read(event: dict, token: str, session_key: str, folder: str) -> dict:
     return merge_turn_answer({}, answer, "PostToolUse") if answer else {}
 
 
+def question_answered(event: dict, token: str, session_key: str, folder: str) -> dict:
+    """The designer answered Claude's AskUserQuestion widget (PostToolUse): no prompt fires for that answer, so it
+    goes to whales here, which may hold a consultation waiting on it. The hook output carrying what whales said
+    back (context for Claude in this same turn, a notice for the designer), or ``{}``."""
+    tool_input = event.get("tool_input") if isinstance(event.get("tool_input"), dict) else {}
+    response = event.get("tool_response") if isinstance(event.get("tool_response"), dict) else {}
+    answers = response.get("answers") if isinstance(response.get("answers"), dict) else tool_input.get("answers")
+    if not isinstance(answers, dict) or not answers:
+        return {}
+    questions = [str(q.get("question")) for q in (tool_input.get("questions") or [])
+                 if isinstance(q, dict) and q.get("question")] or [str(k) for k in answers]
+    body = {"client_session_id": session_key, "host": "claude_code", "cwd": folder or None,
+            "event_id": f"question:{event.get('tool_use_id') or ''}",
+            "payload": {"questions": questions, "answers": answers}}
+    answer = turn_event(gateway_url(), token, "question_answered", body, TURN_DEADLINES["question"])
+    return merge_turn_answer({}, answer, "PostToolUse") if answer else {}
+
+
 # How long the wake-up keeps waiting in all (several requests, each at most TURN_DEADLINES["wake"]); hooks.json's
-# timeout for it is a little longer. A critique of a live page can take several minutes.
-WAKE_TOTAL_S = 840.0
+# timeout for it is a little longer. A critique of a live page can take several minutes, and a consultation waits
+# on the designer.
+WAKE_TOTAL_S = 1800.0
 # Consecutive failed wake-up requests before it stops waiting, and the pause between them.
 _WAKE_MAX_FAILURES = 3
 _WAKE_FAILURE_PAUSE_S = 15.0
+# One wake-up per session, as with autopilot's: each StopWake claims the session's file, and an older one exits when
+# the claim isn't its own any more. The designer's next prompt removes it: a turn is running then, and a wake-up
+# landing in it would arrive mid-turn (the turn hears about the job through its own hooks instead).
+STOPWAKE_DIR = os.path.join(CONFIG_DIR, "stopwake")
+
+
+def _stopwake_path(session_key: str) -> str:
+    safe = re.sub(r"[^A-Za-z0-9_.-]", "_", session_key or "unknown")
+    return os.path.join(STOPWAKE_DIR, f"{safe}.json")
+
+
+def stop_wake_release(session_key: str) -> None:
+    """End this session's wake-up, if any: the designer is active."""
+    try:
+        os.remove(_stopwake_path(session_key))
+    except OSError:
+        pass
+
+
+def _stopwake_mine(session_key: str, claim: str) -> bool:
+    return _read_json(_stopwake_path(session_key), {}).get("claim") == claim
 
 
 def stop_wake(token: str, session_key: str, folder: str, total_s: float = WAKE_TOTAL_S) -> int:
-    """Wait on whales for this session's background jobs; when one finishes, print it and exit 2 (Claude Code wakes
-    Claude with it, even when the session is idle). Exits 0 at once when nothing is running, and when the wait runs
-    out (the next hook delivers it then)."""
+    """Wait on whales for this session's background work (its jobs, and a consultation waiting on the designer); when
+    one finishes, print it and exit 2 (Claude Code wakes Claude with it, even when the session is idle). What keeps it
+    waiting is the server's ``refs`` (what is still pending), whatever kind it is. Exits 0 at once when nothing is
+    pending, when the wait runs out (the next hook delivers it then), and when a newer wake-up or the designer's
+    next prompt has taken over."""
     body = {"client_session_id": session_key, "host": "claude_code", "cwd": folder or None, "event_id": ""}
+    claim = f"{os.getpid()}-{time.time()}"
+    _write_json(_stopwake_path(session_key), {"claim": claim})
+
+    def done(code: int) -> int:
+        if _stopwake_mine(session_key, claim):
+            stop_wake_release(session_key)
+        return code
+
     ends = time.monotonic() + total_s
     failures = 0
     while True:
+        if not _stopwake_mine(session_key, claim):
+            return 0
         left = ends - time.monotonic()
         if left < 10:
-            return 0
+            return done(0)
         answer = turn_event(gateway_url(), token, "wake", body, min(TURN_DEADLINES["wake"], left - 5))
         if answer == {}:
             # No answer at all (the server always answers with its full shape): whales was unreachable, even after
             # turn_event's retry. A restart passes, so keep waiting a little; an outage ends the wait.
             failures += 1
             if failures >= _WAKE_MAX_FAILURES:
-                return 0
+                return done(0)
             time.sleep(min(_WAKE_FAILURE_PAUSE_S, max(0.0, ends - time.monotonic() - 10)))
             continue
         failures = 0
         context = answer.get("context") if isinstance(answer, dict) else None
         if isinstance(context, str) and context.strip():
+            if not _stopwake_mine(session_key, claim):
+                return 0  # a turn started (or a newer wake-up took over) while this one waited: never wake mid-turn
+            stop_wake_release(session_key)
             sys.stderr.write(context.strip() + "\n")
             return 2
         if not (answer or {}).get("refs"):
-            return 0
+            return done(0)
 
 
 def _turn_result(future) -> dict:
@@ -3439,6 +3495,9 @@ def main() -> int:
     sent_at = client_ts()
 
     session_id = event.get("session_id") or event.get("conversation_id") or ""
+    if args.event == "UserPromptSubmit" and args.source == "claude_code_hook" and session_id:
+        # The designer is here: a wake-up still waiting from the last Stop must not land in this turn.
+        stop_wake_release(f"{prefix}:{session_id}")
 
     # Not a capture event: a whales_autopilot answer, whose run's live view opens once (Claude Code only).
     if args.event == "AutopilotResult":
@@ -3507,6 +3566,16 @@ def main() -> int:
     if args.event == "WhalesResult":
         # A whales answer: its critique notes, saved beside the work. Local only; never posted, never printed.
         save_critique_notes(event, folder)
+        return 0
+    if args.event == "QuestionAnswered":
+        # The designer answered an AskUserQuestion widget: sent to whales, and its answer reaches Claude this turn.
+        if turn_live:
+            try:
+                out = question_answered(event, token, f"{prefix}:{session_id}", folder)
+            except Exception:  # noqa: BLE001 — silent: the turn goes on without whales
+                out = {}
+            if out:
+                print(json.dumps(out))
         return 0
     if args.event == "ImageRead":
         if turn_live:

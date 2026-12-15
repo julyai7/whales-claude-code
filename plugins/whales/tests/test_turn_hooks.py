@@ -12,6 +12,8 @@ import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
+import pytest
+
 HOOK = Path(__file__).resolve().parents[1] / "scripts" / "whales_hook.py"
 
 
@@ -23,6 +25,12 @@ def _load():
 
 
 wh = _load()
+
+
+@pytest.fixture(autouse=True)
+def _stopwake_dir(tmp_path, monkeypatch):
+    # stop_wake called in-process claims a file: never under the real ~/.whales.
+    monkeypatch.setattr(wh, "STOPWAKE_DIR", str(tmp_path / "stopwake"))
 
 
 def test_merge_adds_context_notice_and_a_stop_block():
@@ -392,6 +400,128 @@ def test_the_wake_up_keeps_asking_while_jobs_are_pending(monkeypatch):
     assert wh.stop_wake("t", "cc:1", "") == 2 and len(calls) == 3
     monkeypatch.setattr(wh, "turn_event", lambda *a: {"context": None, "refs": []})
     assert wh.stop_wake("t", "cc:1", "") == 0
+
+
+def test_the_wake_up_waits_on_a_pending_consultation_like_any_job(monkeypatch):
+    """No critique job running, but the server lists a chat consultation waiting on the designer: the wake-up keeps
+    asking, and wakes Claude when the answer comes."""
+    answers = [{"context": None, "refs": [{"handle": "co_1", "kind": "consultation", "state": "pending"}]},
+               {"context": "the designer answered your question: go with the dense table", "refs": []}]
+    monkeypatch.setattr(wh, "turn_event", lambda *a: answers.pop(0))
+    assert wh.stop_wake("t", "cc:1", "") == 2 and not answers
+    assert not os.path.exists(wh._stopwake_path("cc:1")), "a wake-up that fired leaves no claim behind"
+
+
+def test_the_wake_up_waits_up_to_half_an_hour():
+    assert wh.WAKE_TOTAL_S == 1800.0
+
+
+def test_a_prompt_during_the_wait_stops_the_wake_up_from_firing_mid_turn(monkeypatch, capsys):
+    def answer(*a):
+        wh.stop_wake_release("cc:1")  # the designer sent a prompt while the request was out
+        return {"context": "whales finished: call whales(ref=\"cb_1\")", "refs": []}
+
+    monkeypatch.setattr(wh, "turn_event", answer)
+    assert wh.stop_wake("t", "cc:1", "") == 0
+    assert capsys.readouterr().err == ""
+
+
+def test_a_newer_wake_up_takes_over_from_an_older_one(monkeypatch, capsys):
+    calls = []
+
+    def answer(*a):
+        calls.append(1)
+        wh._write_json(wh._stopwake_path("cc:1"), {"claim": "newer"})  # the next Stop's wake-up claimed the session
+        return {"context": None, "refs": [{"handle": "cb_1", "state": "pending"}]}
+
+    monkeypatch.setattr(wh, "turn_event", answer)
+    assert wh.stop_wake("t", "cc:1", "") == 0 and len(calls) == 1
+    assert wh._read_json(wh._stopwake_path("cc:1"), {}) == {"claim": "newer"}, "the newer claim is left alone"
+    assert capsys.readouterr().err == ""
+
+
+def test_a_prompt_releases_the_sessions_wake_up_claim(tmp_path):
+    server = _Server({"prompt": {"context": None}})
+    try:
+        home = _home(tmp_path, server.url)
+        claim = home / ".whales" / "stopwake" / "cc_s9.json"
+        claim.parent.mkdir(parents=True)
+        claim.write_text(json.dumps({"claim": "123-1.0"}))
+        other = claim.parent / "cc_other.json"
+        other.write_text(json.dumps({"claim": "x"}))
+        r = _run("UserPromptSubmit", {"session_id": "s9", "prompt": "hi"}, home)
+    finally:
+        server.close()
+    assert r.returncode == 0 and not claim.exists() and other.exists()
+
+
+# --- AskUserQuestion widget answers --------------------------------------------------------------------------------
+
+_WIDGET = {
+    "session_id": "s10", "tool_name": "AskUserQuestion", "tool_use_id": "toolu_q1",
+    "tool_input": {"questions": [{"question": "Which layout?", "header": "Layout", "multiSelect": False,
+                                  "options": [{"label": "Dense table", "description": "more rows"},
+                                              {"label": "Cards", "description": "roomier"}]}],
+                   "answers": {"Which layout?": "Dense table"}},
+    "tool_response": {"questions": [{"question": "Which layout?"}], "answers": {"Which layout?": "Dense table"},
+                      "annotations": {}},
+}
+
+
+def test_a_widget_answer_goes_to_whales_and_its_answer_comes_back_this_turn(tmp_path):
+    server = _Server({"question_answered": {"context": "The designer's answer resolves consultation co_1: dense table.",
+                                            "notice": "whales: answer noted"}})
+    try:
+        r = _run("QuestionAnswered", _WIDGET, _home(tmp_path, server.url))
+    finally:
+        server.close()
+    out = json.loads(r.stdout)
+    assert out["hookSpecificOutput"] == {"hookEventName": "PostToolUse",
+                                         "additionalContext": "The designer's answer resolves consultation co_1: "
+                                                              "dense table."}
+    assert out["systemMessage"] == "whales: answer noted"
+    sent = [b for p, b in server.seen if p == "/hooks/turn/question_answered"]
+    assert len(sent) == 1
+    assert sent[0]["client_session_id"] == "cc:s10" and sent[0]["host"] == "claude_code"
+    assert sent[0]["event_id"] == "question:toolu_q1"
+    assert sent[0]["payload"] == {"questions": ["Which layout?"], "answers": {"Which layout?": "Dense table"}}
+    assert sent[0]["deadline_s"] == wh.TURN_DEADLINES["question"]
+    # Never a capture: the transcript already carries the answer.
+    assert [p for p, _ in server.seen] == ["/hooks/turn/question_answered"]
+
+
+def test_a_widget_answer_is_silent_without_an_answer_or_a_server(tmp_path):
+    quiet = _Server({"question_answered": {"context": None, "notice": None}})
+    try:
+        r = _run("QuestionAnswered", _WIDGET, _home(tmp_path, quiet.url))
+        unanswered = _run("QuestionAnswered", {**_WIDGET, "tool_input": {"questions": []}, "tool_response": {}},
+                          _home(tmp_path / "b", quiet.url))
+        off = _run("QuestionAnswered", _WIDGET, _home(tmp_path / "c", quiet.url), env={"WHALES_TURN": "off"})
+    finally:
+        quiet.close()
+    down = _run("QuestionAnswered", _WIDGET, _home(tmp_path / "d", "http://127.0.0.1:9"))
+    for result in (r, unanswered, off, down):
+        assert result.returncode == 0 and result.stdout.strip() == ""
+    paths = [p for p, _ in quiet.seen]
+    assert paths == ["/hooks/turn/question_answered"], "only the answered widget, with the hook server on, is sent"
+
+
+def test_widget_answers_fall_back_to_the_tool_input_and_the_answer_keys(monkeypatch):
+    sent = []
+    monkeypatch.setattr(wh, "turn_event", lambda url, token, event, body, deadline: (sent.append((event, body)),
+                                                                                     {"context": "ok"})[1])
+    out = wh.question_answered({"tool_use_id": "t", "tool_input": {"answers": {"Q?": "A"}}, "tool_response": "text"},
+                               "tok", "cc:1", "")
+    assert out["hookSpecificOutput"]["additionalContext"] == "ok"
+    assert sent[0][0] == "question_answered" and sent[0][1]["payload"] == {"questions": ["Q?"], "answers": {"Q?": "A"}}
+
+
+def test_hooks_json_sends_widget_answers_after_the_tool():
+    hooks = json.loads((HOOK.parents[1] / "hooks" / "hooks.json").read_text())["hooks"]
+    entry = [e for e in hooks["PostToolUse"] if e.get("matcher") == "AskUserQuestion"]
+    assert entry and entry[0]["hooks"][0]["args"] == ["--event", "QuestionAnswered"]
+    assert entry[0]["hooks"][0]["timeout"] > wh.TURN_DEADLINES["question"]
+    assert not entry[0]["hooks"][0].get("async")
 
 
 # --- a dropped connection is asked once more (JUL-1177) ----------------------------------------------------------
