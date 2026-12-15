@@ -3174,7 +3174,7 @@ def autopilot_wake_text(check: dict) -> str:
     return f"{head} {check.get('message') or ''}".strip()
 
 
-# Dec 15 (Eun): a run's questions, its check-ins every 15 minutes among them ("Go on" / "Stop here"), are asked in
+# Dec 15 (Eun): a run's questions, its check-ins every 5 minutes among them ("Go on" / "Stop here"), are asked in
 # Claude's question box with their own buttons, not as a line of chat.
 _ASK_RUN_QUESTIONS = ("Ask them with the AskUserQuestion tool if you have it: each question exactly as written, its "
                       "options as the buttons in that order (a question with none: \"Yes\" and \"No\" only when it "

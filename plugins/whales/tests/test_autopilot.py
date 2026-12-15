@@ -802,7 +802,7 @@ class TestWakeOnSteer:
         assert code == 2 and "- Who approves?" in err and "- Which plan?" in err and "steer kind=answer" in err
 
     def test_a_check_in_is_asked_in_the_question_box_with_its_buttons(self, watch, capsys):
-        """Dec 15 (Eun): the run's check-in every 15 minutes comes up in Claude's question box, not as chat."""
+        """Dec 15 (Eun): the run's check-in every 5 minutes comes up in Claude's question box, not as chat."""
         gate = _check("waiting_person")
         gate["questions"] = [{"question": "Maya would go on to Hi-fi next (about 9 min). Go on, or stop here?",
                               "say_first": "I, as a host, can't see payouts.",
