@@ -2957,6 +2957,20 @@ def _autopilot_reply(tool_response) -> dict:
     return {}
 
 
+def _question_keys(reply: dict) -> list:
+    """The open questions of a whales_autopilot answer or a run check, each by its id (its words when it has none)."""
+    return [str(q.get("question_id") or q.get("question")) for q in (reply.get("questions") or [])
+            if isinstance(q, dict) and (q.get("question_id") or q.get("question"))]
+
+
+def note_questions_given(session_id: str, reply: dict) -> None:
+    """Dec 15: the questions Claude has been given to ask, kept on the marker. The wake-up then tells a question raised
+    while Claude was finishing its message (never given) from one it has already asked."""
+    had = _read_json(_autopilot_marker(session_id), {}).get("asked")
+    had = had if isinstance(had, list) else []
+    _marker_update(session_id, asked=(had + [k for k in _question_keys(reply) if k not in had])[-200:])
+
+
 def note_autopilot_instruction(event: dict, session_id: str) -> None:
     """PostToolUse on whales_autopilot: the instruction the run just gave Claude, ``{id, move}``, kept on the marker
     until a ``next`` returns it (Contract B's plugin hint, for when whales can't read the run at Stop)."""
@@ -2971,6 +2985,8 @@ def note_autopilot_instruction(event: dict, session_id: str) -> None:
         fields["instruction"] = {"id": str(ins["id"]), "move": str(ins.get("move") or "")}
     if fields and os.path.isfile(_autopilot_marker(session_id)):
         _marker_update(session_id, **fields)
+        if reply.get("run_id"):
+            note_questions_given(session_id, reply)
 
 
 def _routed_file(session_id: str) -> str:
@@ -3096,7 +3112,9 @@ def autopilot_output(event_name: str, event: dict, session_id: str, prefix: str,
             if isinstance(q, dict) and q.get("question"):
                 lines.append(f"- {q['question']}")
         lines.append("If this message answers them, answer with whales_autopilot steer kind=answer "
-                     "(one call per question, their words as text); otherwise ask them.")
+                     "(one call per question, their words as text); otherwise ask them, with the AskUserQuestion tool "
+                     "when you have it. Call whales_autopilot next with the run_id to get their options.")
+        note_questions_given(session_id, check)
         out = {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit",
                                       "additionalContext": "\n".join(lines)}}
     _marker_update(session_id, run_id=run_id, blocks=blocks)
@@ -3118,6 +3136,7 @@ AUTOPILOT_WAKE_S = 2 * 3600       # runs take an hour or two; the hooks.json tim
 _AUTOPILOT_WAKE_POLL_S = 15.0
 _AUTOPILOT_WAKE_MAX_FAILURES = 10  # consecutive failed checks (~2.5 minutes) before it stops watching
 _AUTOPILOT_WAKES_ON = ("waiting_host", "waiting_person", "done", "failed")
+_AUTOPILOT_GOES_ON = ("running", "working")
 
 
 def _wake_path(session_id: str) -> str:
@@ -3151,6 +3170,25 @@ def _run_seen(check: dict) -> tuple:
     return (check.get("status"), questions, check.get("message") or "")
 
 
+# Dec 15 (Eun: "this should have populated in question modal"): asked in a message, a run's questions were missed.
+_ASK_WITH_BUTTONS = ("Ask them now with the AskUserQuestion tool when you have it (each question in one sentence, its "
+                     "options as the buttons, what the run assumes as the first one), otherwise in one short message. "
+                     "Send each answer with whales_autopilot steer kind=answer (its question_id, their words as text), "
+                     "then call next with run_id {run_id}.")
+
+
+def _question_lines(check: dict) -> list:
+    """Each open question on a line, with its id, its options and what the run assumes, so it can be asked as given."""
+    out = []
+    for q in check.get("questions") or []:
+        if not isinstance(q, dict) or not q.get("question"):
+            continue
+        options = " / ".join(str(o) for o in (q.get("options") or []) if o)
+        out.append(f"- {q['question']}" + (f" [question_id: {q['question_id']}]" if q.get("question_id") else "")
+                   + (f" [options: {options}]" if options else "") + (f" [assumes: {q['assumed']}]" if q.get("assumed") else ""))
+    return out
+
+
 def autopilot_wake_text(check: dict) -> str:
     """What the woken agent reads: what happened and what to do, in the run's own words."""
     run_id = check.get("run_id") or ""
@@ -3162,11 +3200,14 @@ def autopilot_wake_text(check: dict) -> str:
                 "(no result), and follow the whales-autopilot skill.")
     if status == "waiting_person":
         lines = [f"{head} It is waiting on the designer:"]
-        lines += [f"- {q['question']}" for q in (check.get("questions") or [])
-                  if isinstance(q, dict) and q.get("question")]
-        lines.append("Ask them here, in one short message (they can also answer in the live view). Send each "
-                     "answer with whales_autopilot steer kind=answer (the question, their words as text), then "
-                     f"call next with run_id {run_id}.")
+        lines += _question_lines(check)
+        lines.append("The run goes no further until they answer. " + _ASK_WITH_BUTTONS.format(run_id=run_id))
+        return "\n".join(lines)
+    if status in _AUTOPILOT_GOES_ON:
+        lines = [f"While you were idle, whales autopilot run {run_id} raised questions for the designer. It goes on "
+                 "with its guess until they answer:"]
+        lines += _question_lines(check)
+        lines.append(_ASK_WITH_BUTTONS.format(run_id=run_id))
         return "\n".join(lines)
     return f"{head} {check.get('message') or ''}".strip()
 
@@ -3202,10 +3243,19 @@ def autopilot_wake(token: str, session_key: str, session_id: str, total_s: "floa
             if not check.get("run_id") or status == "stopped":
                 autopilot_wake_release(session_id)  # nothing left to watch; the designer stopped it themselves
                 return 0
-            if seen is not None and now != seen and status in _AUTOPILOT_WAKES_ON:
+            news = seen is not None and now != seen and status in _AUTOPILOT_WAKES_ON
+            if status == "waiting_person" or status in _AUTOPILOT_GOES_ON:
+                # Questions are news when Claude was never given them, even on the first check (raised while it was
+                # finishing its message) and while the run goes on; one it has asked is never asked again.
+                asked = _read_json(_autopilot_marker(session_id), {}).get("asked")
+                if isinstance(asked, list):
+                    news = any(k not in asked for k in _question_keys(check))
+            if news:
                 if not _wake_still_mine(session_id, claim):
                     return 0
                 autopilot_wake_release(session_id)
+                if os.path.isfile(_autopilot_marker(session_id)):
+                    note_questions_given(session_id, check)
                 sys.stderr.write(autopilot_wake_text(check) + "\n")
                 return 2
             seen = now
