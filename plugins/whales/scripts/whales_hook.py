@@ -3123,6 +3123,16 @@ AUTOPILOT_WAKE_S = 2 * 3600       # runs take an hour or two; the hooks.json tim
 _AUTOPILOT_WAKE_POLL_S = 15.0
 _AUTOPILOT_WAKE_MAX_FAILURES = 10  # consecutive failed checks (~2.5 minutes) before it stops watching
 _AUTOPILOT_WAKES_ON = ("waiting_host", "waiting_person", "done", "failed")
+# Dec 15 (Eun): most of a run's questions are asked while it goes on with its own guess (status stays running), so
+# the statuses above never woke the agent for them and they reached the chat minutes late. A question the run hadn't
+# asked before wakes it too.
+_RUNNING = ("running", "working")
+
+
+def _new_run_questions(asked: set, now: tuple) -> bool:
+    """A running run asked something not seen at all during this watch (`asked`: every question seen so far; the chat's
+    list is capped and reordered, so one can drop out and come back)."""
+    return now[0] in _RUNNING and bool(set(now[1]) - asked)
 
 
 def _wake_path(session_id: str) -> str:
@@ -3165,6 +3175,13 @@ def autopilot_wake_text(check: dict) -> str:
     if status == "waiting_host":
         return (f"{head} It has a move waiting for you: call whales_autopilot with action=next and run_id {run_id} "
                 "(no result), and follow the whales-autopilot skill.")
+    if status in _RUNNING and check.get("questions"):
+        lines = [f"{head} It asked the designer something and goes on with its guess until they answer:",
+                 *_run_question_lines(check)]
+        lines.append(f"Ask them here (they can also answer in the live view). {_ASK_RUN_QUESTIONS} Send each "
+                     "answer with whales_autopilot steer kind=answer (the question, their words as text), then "
+                     f"call next with run_id {run_id}.")
+        return "\n".join(lines)
     if status == "waiting_person":
         lines = [f"{head} It is waiting on the designer:", *_run_question_lines(check)]
         lines.append(f"Ask them here (they can also answer in the live view). {_ASK_RUN_QUESTIONS} Send each "
@@ -3211,6 +3228,7 @@ def autopilot_wake(token: str, session_key: str, session_id: str, total_s: "floa
     claim = _wake_claim(session_id)
     ends = time.monotonic() + total_s
     seen = None
+    asked: set = set()
     failures = 0
     url = gateway_url()
     while True:
@@ -3229,13 +3247,14 @@ def autopilot_wake(token: str, session_key: str, session_id: str, total_s: "floa
             if not check.get("run_id") or status == "stopped":
                 autopilot_wake_release(session_id)  # nothing left to watch; the designer stopped it themselves
                 return 0
-            if seen is not None and now != seen and status in _AUTOPILOT_WAKES_ON:
+            if seen is not None and now != seen and (status in _AUTOPILOT_WAKES_ON or _new_run_questions(asked, now)):
                 if not _wake_still_mine(session_id, claim):
                     return 0
                 autopilot_wake_release(session_id)
                 sys.stderr.write(autopilot_wake_text(check) + "\n")
                 return 2
             seen = now
+            asked |= set(now[1])
         if time.monotonic() + poll_s >= ends:
             if _wake_still_mine(session_id, claim):
                 autopilot_wake_release(session_id)

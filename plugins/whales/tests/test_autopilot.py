@@ -813,6 +813,20 @@ class TestWakeOnSteer:
         assert 'options: "Go on (~9 min)", "Run the rest without stopping", "Stop here"' in err
         assert "say_first: I, as a host, can't see payouts." in err
 
+    def test_a_question_asked_while_the_run_goes_on_wakes_it(self, watch, capsys):
+        """Dec 15 (Eun): the brief's questions are asked while the run carries on (status running); only new ones wake."""
+        asked = _check("running", questions=["Who builds this workflow?"])
+        code, _ = watch([_check("running"), asked])
+        err = capsys.readouterr().err
+        assert code == 2 and "- Who builds this workflow?" in err and "goes on with its guess" in err
+        assert "AskUserQuestion" in err and "steer kind=answer" in err
+
+    def test_questions_already_asked_dont_wake_it_again(self, watch, capsys):
+        asked = _check("running", questions=["Who builds this workflow?"])
+        fewer = _check("running", questions=[])
+        code, calls = watch([asked, asked, fewer, asked], total_s=3.5)
+        assert code == 0 and len(calls) == 4 and capsys.readouterr().err == ""
+
     def test_resuming_to_the_end_wakes_it_to_show_the_result(self, watch, capsys):
         done = _check("done", message="The run is done; the best version is v3. Show the designer the result.")
         code, _ = watch([_check("paused"), _check("running"), done])
