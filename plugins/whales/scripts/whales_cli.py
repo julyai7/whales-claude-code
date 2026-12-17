@@ -256,6 +256,9 @@ def _checks() -> list[tuple[str, str, str]]:
               "Cursor's whales hook is the current one")
         check(os.path.isfile(up.CAPTURE), "the capture hook is in ~/.whales/scripts")
     check(os.path.isfile(up.HELPER), "the critique upload helper is in ~/.whales/scripts")
+    if not up.shooter_ready():
+        out.append((WARN, "whales' screenshot tool for background runs is "
+                    + ("being set up" if up._shoot_setup_running() else "not set up"), up.SHOOT_SETUP))
     last = up.read_state().get("last_run") or {}
     check(last.get("result") != "failed", "the last update succeeded"
           + (f" (it said: {last.get('error')})" if last.get("result") == "failed" else ""),

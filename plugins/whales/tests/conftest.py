@@ -10,3 +10,5 @@ import pytest
 @pytest.fixture(autouse=True)
 def _hook_server_off(monkeypatch):
     monkeypatch.setenv("WHALES_TURN", "off")
+    # No test installs Playwright (JUL-1284's setup is started by every sync)
+    monkeypatch.setenv("WHALES_SHOOTER_SETUP", "off")

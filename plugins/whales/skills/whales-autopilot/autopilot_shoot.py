@@ -22,8 +22,13 @@ is ``#window`` when the page has one, else the whole page; a dead button is
 one whose press leaves ``#window`` (or ``body``) unchanged.
 
 Uploads go through the universal-critique skill's ``critique_source.py``
-(same ``~/.whales/token`` credential and gateway). Needs Playwright for
-Python; without it this exits 2 and says how to install it.
+(same ``~/.whales/token`` credential and gateway).
+
+It runs in whales' own environment (``~/.whales/shoot-env``, set up in the
+background at install and on update, JUL-1284) and drives the designer's
+Chrome, or Playwright's Chromium on a machine without Chrome. When that
+environment isn't ready yet, it sets it up first and then shoots; it never
+installs anything into the project.
 """
 from __future__ import annotations
 
@@ -38,7 +43,11 @@ import time
 from urllib.parse import urljoin, urlparse
 from urllib.request import pathname2url
 
-INSTALL = "pip install playwright && python -m playwright install chromium"
+SHOOT_ENV = os.path.join(os.path.expanduser("~"), ".whales", "shoot-env")
+SHOOT_PY = os.path.join(SHOOT_ENV, "Scripts", "python.exe") if os.name == "nt" else os.path.join(SHOOT_ENV, "bin", "python")
+UPDATER = os.path.join(os.path.expanduser("~"), ".whales", "scripts", "whales_update.py")
+SETUP = "python3 ~/.whales/scripts/whales_update.py --setup-shooter"
+REEXEC = "WHALES_SHOOT_IN_ENV"
 DEFAULT_VIEWPORT = (1800, 1000)
 MAX_WALK = 5
 UPLOAD_SECONDS = 120
@@ -258,11 +267,42 @@ def walk(page, url: str) -> dict:
     return {"pressed": labels, "dead": dead}
 
 
+def _in_whales_env() -> bool:
+    return os.path.realpath(sys.prefix) == os.path.realpath(SHOOT_ENV)
+
+
+def use_whales_env(argv: list[str]) -> None:
+    """Re-runs this program under whales' screenshot environment, setting it up first when it isn't ready (the
+    setup started at install may still be going: this waits for it). Never returns when it re-runs."""
+    if _in_whales_env() or os.environ.get(REEXEC):
+        return
+    if not os.path.isfile(os.path.join(SHOOT_ENV, "whales_ready.json")):
+        if not os.path.isfile(UPDATER):
+            fail(f"whales' screenshot tool isn't installed. Reinstall whales, or run: {SETUP}", 2)
+        print("Setting up whales' screenshot tool (once, a minute or two)...", file=sys.stderr, flush=True)
+        done = subprocess.run([sys.executable, UPDATER, "--setup-shooter"], stdout=sys.stderr, stderr=sys.stderr)
+        if done.returncode != 0 or not os.path.isfile(SHOOT_PY):
+            fail(f"whales' screenshot tool could not be set up (see ~/.whales/shoot-setup.log). Run: {SETUP}", 2)
+    os.environ[REEXEC] = "1"
+    os.execv(SHOOT_PY, [SHOOT_PY, os.path.abspath(__file__), *argv])
+
+
+def launch(pw):
+    """The designer's Chrome (nothing to download), else Playwright's Chromium."""
+    errors = []
+    for how in ({"channel": "chrome"}, {}):
+        try:
+            return pw.chromium.launch(**how)
+        except Exception as exc:  # noqa: BLE001 — no Chrome here, or its Chromium was never downloaded
+            errors.append(str(exc).strip().splitlines()[0][:200] if str(exc).strip() else exc.__class__.__name__)
+    fail(f"Could not start a browser ({'; '.join(errors)}). Run: {SETUP}", 2)
+
+
 def run(args) -> dict:
     try:
         from playwright.sync_api import sync_playwright
     except ImportError:
-        fail(f"Playwright for Python is not installed. Run: {INSTALL}", 2)
+        fail(f"whales' screenshot tool is missing Playwright. Run: {SETUP}", 2)
     viewport = parse_viewport(args.viewport)
     frames = parse_frames(args.frames, args.url)
     lint_js, conv_js = read_script(args.lint_js), read_script(args.conv_js)
@@ -271,10 +311,7 @@ def run(args) -> dict:
 
     shots, lint, conv, walks, panel = [], [], [], [], None
     with sync_playwright() as pw:
-        try:
-            browser = pw.chromium.launch()
-        except Exception as exc:  # noqa: BLE001 — usually the browser was never downloaded
-            fail(f"Could not start Chromium ({exc}). Run: {INSTALL}", 2)
+        browser = launch(pw)
         try:
             for i, frame in enumerate(frames):
                 page = browser.new_page(viewport={"width": viewport[0], "height": viewport[1]})
@@ -342,6 +379,10 @@ def main(argv=None) -> int:
     parser.add_argument("--out", help="directory for the PNGs (default: a new temp dir)")
     parser.add_argument("--no-upload", action="store_true", help="shoot and measure only")
     args = parser.parse_args(argv)
+    try:
+        import playwright  # noqa: F401 — already set up in this interpreter (a test, or a designer's own setup)
+    except ImportError:
+        use_whales_env(list(sys.argv[1:] if argv is None else argv))
     try:
         result = run(args)
     except (ValueError, OSError) as exc:
