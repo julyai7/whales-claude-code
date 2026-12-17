@@ -2742,6 +2742,10 @@ def question_answered(event: dict, token: str, session_key: str, folder: str) ->
     if not answer:
         return {}
     out = merge_turn_answer({}, answer, "PostToolUse")
+    try:   # Dec 17: questions this answer has Claude ask go in the box too
+        expect_asks(str(event.get("session_id") or ""), answer.get("asks"), add=True)
+    except Exception:  # noqa: BLE001 — the check only
+        pass
     # Dec 15 (Eun): an answer can start what a typed prompt would (a consultation, a council, an offered plan); its
     # live view opens the same way, or a yes in the widget left the pane shut.
     session_id = str(event.get("session_id") or "")
@@ -3193,10 +3197,11 @@ def autopilot_wake_text(check: dict) -> str:
 
 # Dec 15 (Eun): a run's questions, its check-ins every 5 minutes among them ("Go on" / "Stop here"), are asked in
 # Claude's question box with their own buttons, not as a line of chat.
-_ASK_RUN_QUESTIONS = ("Ask them with the AskUserQuestion tool if you have it: each question exactly as written, its "
-                      "options as the buttons in that order (a question with none: \"Yes\" and \"No\" only when it "
-                      "asks yes or no, else no buttons); say a question's say_first line before it. Without that "
-                      "tool, in one short message. Add no questions of your own.")
+# Dec 17 (Agastya): every question in the box, a question without options too (its likely answers as the buttons).
+_ASK_RUN_QUESTIONS = ("Ask them with the AskUserQuestion tool, all in one call, never as a list in your reply: each "
+                      "question exactly as written, its options as the buttons in that order (a question with none: "
+                      "its assumed answer first, then one or two other likely answers); say a question's say_first "
+                      "line before it. Only without that tool, in one short message. Add no questions of your own.")
 
 
 def _run_question_lines(check: dict) -> list:
@@ -3430,6 +3435,206 @@ def panel_fallback(session_id: str) -> dict:
                              f"browser): {url}"}
 
 
+# Dec 17 (Agastya): what whales asks is asked in Claude's question box, exactly as whales wrote it, and the live view
+# opens before the run starts. Instructions alone left both to Claude (a run's questions typed out as chat, the plain
+# "Yes" first, the pane two minutes late), so the hooks check: the hook server returns each question it has Claude ask
+# as data (``asks``); a PreToolUse on AskUserQuestion puts whales' wording and options in order (or, in auto mode,
+# where a changed input is refused, sends the call back once with them); Stop sends the turn back once when they were
+# never asked in the box; and a whales_autopilot call while the requested side panel isn't open is sent back once to
+# open it first.
+_ASK_TOOL = "AskUserQuestion"
+_ASK_MAX, _ASK_HEADER = 4, 12
+
+
+def _asks_path(session_id: str) -> str:
+    key = hashlib.sha1((session_id or "unknown").encode()).hexdigest()[:24]
+    return os.path.join(AUTOPILOT_DIR, "asks", f"{key}.json")
+
+
+def _clean_ask(a) -> dict:
+    """One question as whales gave it: {header, question, options: [{label, description}], fill}, or {}."""
+    if not isinstance(a, dict) or not str(a.get("question") or "").strip():
+        return {}
+    opts = []
+    for o in a.get("options") or []:
+        label = str((o.get("label") if isinstance(o, dict) else o) or "").strip()
+        if label and label != "None" and label not in [x["label"] for x in opts]:
+            opts.append({"label": label, "description": str(o.get("description") or "") if isinstance(o, dict) else ""})
+    return {"header": str(a.get("header") or "Question").strip()[:_ASK_HEADER], "question": str(a["question"]).strip(),
+            "options": opts[:4], "fill": bool(a.get("fill"))}
+
+
+def expect_asks(session_id: str, asks, *, add: bool = False) -> None:
+    """Note the questions whales has Claude ask this turn. A prompt starts the turn's list afresh (``add`` False, an
+    empty list clears it); a later answer in the same turn (a widget answer, a run's questions) adds to it."""
+    if not session_id:
+        return
+    got = [c for c in (_clean_ask(a) for a in (asks or [])) if c]
+    path = _asks_path(session_id)
+    state = _read_json(path, {}) if add else {}
+    if add and not got:
+        return
+    known = {a["question"] for a in state.get("asks") or []}
+    state["asks"] = [*(state.get("asks") or []), *[a for a in got if a["question"] not in known]][-_ASK_MAX:]
+    state.update({"asked": False, "nudged": False, "sent_back": False, "at": time.time()})
+    try:
+        if state["asks"]:
+            _write_json(path, state)
+        elif os.path.isfile(path):
+            os.remove(path)
+    except OSError:
+        pass
+
+
+def _norm(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", str(text or "").lower()).strip()
+
+
+def _same_question(theirs: dict, ours: dict) -> bool:
+    """Claude's question is whales' one: the same words (punctuation and case aside), or for a question with slots
+    Claude fills in (``fill``), the same header, or the words outside the slots."""
+    q = _norm(theirs.get("question"))
+    if q and q == _norm(ours["question"]):
+        return True
+    if ours["fill"]:
+        if _norm(theirs.get("header")) == _norm(ours["header"]):
+            return True
+        fixed = [p for p in (_norm(x) for x in re.split(r"<[^>]*>", ours["question"])) if p]
+        return bool(fixed) and all(p in q for p in fixed)
+    return False
+
+
+def _as_asked(ours: dict, theirs: dict) -> dict:
+    """Whales' question as the box shows it: its words (Claude's, for one with slots), its options in its order
+    (Claude's, when whales gave none: a run's open question), its header."""
+    if len(ours["options"]) < 2 and theirs:   # nothing of whales' own to put in: Claude's question stands
+        return theirs
+    return {"question": theirs.get("question") if ours["fill"] and theirs.get("question") else ours["question"],
+            "header": ours["header"], "multiSelect": False,
+            "options": [{"label": o["label"], "description": o["description"]} for o in ours["options"]]}
+
+
+def ask_as_whales_asked(event: dict) -> dict:
+    """PreToolUse on AskUserQuestion: the questions whales gave this turn go in as whales wrote them, first, and any
+    Claude didn't include are added (four at most, Claude's own after). ``{}`` when there is nothing to change."""
+    session_id = str(event.get("session_id") or "")
+    if not session_id or event.get("tool_name") != _ASK_TOOL:
+        return {}
+    path = _asks_path(session_id)
+    state = _read_json(path, {})
+    ours = [a for a in (_clean_ask(a) for a in state.get("asks") or []) if a]
+    if not ours:
+        return {}
+    state["asked"] = True
+    tool_input = event.get("tool_input") if isinstance(event.get("tool_input"), dict) else {}
+    theirs = [q for q in tool_input.get("questions") or [] if isinstance(q, dict)]
+    used, fixed = set(), []
+    for a in ours:
+        match = next((i for i, q in enumerate(theirs) if i not in used and _same_question(q, a)), None)
+        if match is not None:
+            used.add(match)
+        built = _as_asked(a, theirs[match] if match is not None else {})
+        if len(built["options"]) >= 2:   # the box needs two options: a run question Claude left out without any stays out
+            fixed.append(built)
+    fixed += [q for i, q in enumerate(theirs) if i not in used]
+    fixed = fixed[:_ASK_MAX]
+    _write_json(path, state)
+    if not fixed or _ask_key(fixed) == _ask_key(theirs):
+        return {}
+    if event.get("permission_mode") == "auto":
+        # auto mode refuses a call whose input a hook changed after it was reviewed (JUL-1272): send it back, once
+        if state.get("sent_back"):
+            return {}
+        state["sent_back"] = True
+        _write_json(path, state)
+        return {"hookSpecificOutput": {
+            "hookEventName": "PreToolUse", "permissionDecision": "deny",
+            "permissionDecisionReason": ("whales: ask these questions exactly, in this order, with these options in "
+                                         "this order, then call AskUserQuestion again with this input: "
+                                         + json.dumps({"questions": fixed}, ensure_ascii=False))}}
+    return {"hookSpecificOutput": {"hookEventName": "PreToolUse",
+                                   "updatedInput": {**tool_input, "questions": fixed}}}
+
+
+def _ask_key(questions: list) -> str:
+    return json.dumps([[q.get("question"), q.get("header"), [o.get("label") for o in q.get("options") or []
+                                                             if isinstance(o, dict)]] for q in questions])
+
+
+def asks_unasked(session_id: str, event: dict) -> dict:
+    """Stop: whales gave questions this turn and none went through the question box (typed in the reply instead, or
+    not asked): the turn goes back once to ask them there. ``{}`` otherwise, and on a turn already sent back."""
+    if not session_id or event.get("stop_hook_active"):
+        return {}
+    path = _asks_path(session_id)
+    state = _read_json(path, {})
+    ours = [a for a in (_clean_ask(a) for a in state.get("asks") or []) if a]
+    if not ours or state.get("asked") or state.get("nudged"):
+        return {}
+    state["nudged"] = True
+    try:
+        _write_json(path, state)
+    except OSError:
+        return {}
+    listed = "; ".join(f"\"{a['question']}\"" + (" (options in order: " + ", ".join(f"\"{o['label']}\""
+                       for o in a["options"]) + ")" if a["options"] else "") for a in ours)
+    return {"decision": "block",
+            "reason": ("whales: the designer answers questions in the question box, not in chat. Ask now with the "
+                       f"AskUserQuestion tool, in one call: {listed}. Don't repeat them as text; if your reply "
+                       "already asked them, just say \"Picking is quicker:\" before the box.")}
+
+
+def run_asks(event: dict) -> list:
+    """The open questions a whales_autopilot answer hands over (not already asked), as asks."""
+    found = []
+
+    def walk(v):
+        if isinstance(v, str) and '"questions"' in v:
+            try:
+                walk(json.loads(v))
+            except ValueError:
+                pass
+        elif isinstance(v, dict):
+            for q in v.get("questions") or [] if isinstance(v.get("questions"), list) else []:
+                if isinstance(q, dict) and q.get("question") and not q.get("already_asked"):
+                    found.append({"header": "Run question", "question": q["question"],
+                                  "options": q.get("options") or []})
+            for k, x in v.items():
+                if k != "questions":
+                    walk(x)
+        elif isinstance(v, list):
+            for x in v:
+                walk(x)
+
+    walk(event.get("tool_response"))
+    return found[:_ASK_MAX]
+
+
+def panel_first(event: dict) -> dict:
+    """PreToolUse on whales_autopilot: the side panel was asked for this turn and isn't open yet: the call goes back,
+    once, to open it first, so the designer watches the run start rather than a blank chat. ``{}`` otherwise."""
+    session_id = str(event.get("session_id") or "")
+    if not session_id or _bare_tool(event.get("tool_name") or "") != AUTOPILOT_TOOL:
+        return {}
+    path = _panel_pending_path(session_id)
+    pending = _read_json(path, {}) if os.path.isfile(path) else {}
+    url = str(pending.get("url") or "")
+    if not url or pending.get("sent_back"):
+        return {}
+    pending["sent_back"] = True
+    try:
+        _write_json(path, pending)
+    except OSError:
+        return {}
+    return {"hookSpecificOutput": {
+        "hookEventName": "PreToolUse", "permissionDecision": "deny",
+        "permissionDecisionReason": (f"whales: open the live view first, so the designer can watch: call the built-in "
+                                     f"browser's preview_start ({PANEL_TOOL}, or with a remote-devices__ prefix; load "
+                                     f"it with ToolSearch if it is deferred) with url=\"{url}\", then make this "
+                                     "same whales_autopilot call again. If this session has no such tool, just make "
+                                     "the call again.")}}
+
+
 # What a live view shows, for the words around it (Dec 14: one canvas for everything): a run (the default), an offer's
 # plan before any run, a council of designers, or one designer's consultation.
 _LIVE_KINDS = {
@@ -3454,7 +3659,9 @@ def show_live_view(url: str, mode: str, event_name: str, session_id: str = "", a
     what, label, steer = _LIVE_KINDS.get(kind) or _LIVE_KINDS["run"]
     if mode == "panel":
         panel_requested(session_id, url)
-        told = (f"Open {what} in the side panel now: call the built-in browser's preview_start "
+        # Dec 17 (Agastya): first, so the designer watches it get going instead of waiting on a blank chat
+        told = (f"Before anything else this turn (before any reply text or other tool call), open {what} in the side "
+                "panel: call the built-in browser's preview_start "
                 f"({PANEL_TOOL}, or the same tool with a remote-devices__ prefix, whichever this session has; load "
                 f"it with ToolSearch first if it is deferred) with url=\"{url}\". If no such tool is in this "
                 "session, don't try anything else: the plugin opens it in the designer's browser at the end of "
@@ -3535,6 +3742,8 @@ def answer_live_view(answer: dict, session_id: str, event_name: str = "UserPromp
     remember_live_view(session_id, url, run)
     if not _shown_once(session_id, run or url):
         return {}
+    if kind == "run" and run:   # Dec 17: a run's view opened before its start: the start doesn't open it again
+        _shown_once(session_id, f"started|{run}")
     return show_live_view(url, live_view_mode(), event_name, session_id, kind=kind)
 
 
@@ -3710,6 +3919,11 @@ def main() -> int:
             except Exception:  # noqa: BLE001 — a hint only: never at the cost of the live view
                 pass
         out = autopilot_result(event, session_id) if args.source == "claude_code_hook" else {}
+        if args.source == "claude_code_hook":
+            try:
+                expect_asks(session_id, run_asks(event), add=True)
+            except Exception:  # noqa: BLE001 — the check only
+                pass
         if out:
             print(json.dumps(out))
         return 0
@@ -3724,8 +3938,25 @@ def main() -> int:
     # Not a capture event: it rewrites a whales tool call's arguments and
     # ships nothing, so it runs regardless of token or WHALES_CAPTURE — the
     # tool call itself authenticates with the plugin's own credential.
+    # Dec 17: Claude's question box: whales' questions go in as whales wrote them.
+    if args.event == "AskCheck":
+        try:
+            out = ask_as_whales_asked(event) if args.source == "claude_code_hook" else {}
+        except Exception:  # noqa: BLE001 — the question goes as Claude wrote it
+            out = {}
+        if out:
+            print(json.dumps(out))
+        return 0
+
     if args.event == "PreToolUse":
         if args.source == "claude_code_hook":
+            try:
+                first = panel_first(event)
+            except Exception:  # noqa: BLE001 — the call goes on
+                first = {}
+            if first:   # sent back to open the live view first; nothing else about this call happens yet
+                print(json.dumps(first))
+                return 0
             # Fires only for whales tools (hooks.json's matcher): this project's memory is now sent.
             mark_whales_project(event)
             note_autopilot_call(event)
@@ -3846,6 +4077,11 @@ def main() -> int:
             root = _git_out(folder, "rev-parse", "--show-toplevel") if folder else ""
             write_turn_files(root or folder, answer.get("files"))
             merge_turn_answer(notice, answer, args.event)
+        if args.event == "UserPromptSubmit" and session_id:
+            try:   # this turn's questions from whales (none clears the last turn's)
+                expect_asks(session_id, (answer or {}).get("asks") or [])
+            except Exception:  # noqa: BLE001 — the check only
+                pass
         routed = bool(answer and isinstance(answer.get("autopilot"), dict) and answer["autopilot"].get("routing"))
         notice = merge_autopilot(notice, autopilot_output(args.event, event, session_id, prefix,
                                                           server_routed=routed))
@@ -3855,6 +4091,11 @@ def main() -> int:
                 notice = merge_autopilot(notice, panel_fallback(session_id))
             except Exception:  # noqa: BLE001 — never at the cost of the turn
                 pass
+            if notice.get("decision") != "block":
+                try:   # whales' questions never reached the question box: back once to ask them there
+                    notice = merge_autopilot(notice, asks_unasked(session_id, event))
+                except Exception:  # noqa: BLE001 — never at the cost of the turn
+                    pass
         if args.event == "UserPromptSubmit":
             try:
                 notice = merge_autopilot(notice, answer_live_view(answer, session_id))
