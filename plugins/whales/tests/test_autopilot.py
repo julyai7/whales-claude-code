@@ -10,6 +10,7 @@ from __future__ import annotations
 import importlib.util
 import io
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -968,3 +969,98 @@ class TestRunTurnsWithTheHookServer:
                                               "move": "retouch", "role": "run"}
         wh.note_routing("s1", {"autopilot": {"routing": True, "turn": {"run_id": "r1", "role": "steer"}}})
         assert wh.capture_run_stamp("s1")["role"] == "steer"
+
+
+class TestAskedAsWhalesAsked:
+    """Dec 17: whales' questions go in Claude's question box exactly as whales gave them, and the live view opens
+    before the run starts."""
+    OFFER = {"header": "Start run?", "question": "Want Kim to build it?", "fill": False,
+             "options": [{"label": "Yes, Kim builds it", "description": "their way"},
+                         {"label": "Yes, on my own layer", "description": ""}, {"label": "No", "description": ""}]}
+
+    def _ask(self, questions, mode="default"):
+        return {"session_id": "s1", "tool_name": "AskUserQuestion", "permission_mode": mode,
+                "tool_input": {"questions": questions}}
+
+    def test_whales_order_and_wording_replace_claudes(self, gw):
+        wh.expect_asks("s1", [self.OFFER])
+        mine = {"question": "Want Kim to build it?", "header": "Build", "multiSelect": False,
+                "options": [{"label": "Yes"}, {"label": "Yes, Kim builds it"}, {"label": "No"}]}
+        out = wh.ask_as_whales_asked(self._ask([mine]))
+        q = out["hookSpecificOutput"]["updatedInput"]["questions"]
+        assert [o["label"] for o in q[0]["options"]] == ["Yes, Kim builds it", "Yes, on my own layer", "No"]
+        assert q[0]["header"] == "Start run?" and "permissionDecision" not in out["hookSpecificOutput"]
+
+    def test_a_question_claude_left_out_is_added_and_its_own_kept_after(self, gw):
+        wh.expect_asks("s1", [self.OFFER])
+        own = {"question": "Which screen?", "header": "Screen", "options": [{"label": "A"}, {"label": "B"}]}
+        q = wh.ask_as_whales_asked(self._ask([own]))["hookSpecificOutput"]["updatedInput"]["questions"]
+        assert [x["question"] for x in q] == ["Want Kim to build it?", "Which screen?"]
+
+    def test_nothing_changes_when_it_already_matches_or_whales_asked_nothing(self, gw):
+        assert wh.ask_as_whales_asked(self._ask([{"question": "x?"}])) == {}
+        wh.expect_asks("s1", [self.OFFER])
+        exact = {"question": self.OFFER["question"], "header": "Start run?", "multiSelect": False,
+                 "options": self.OFFER["options"]}
+        assert wh.ask_as_whales_asked(self._ask([exact])) == {}
+
+    def test_auto_mode_sends_it_back_once_instead_of_changing_it(self, gw):
+        wh.expect_asks("s1", [self.OFFER])
+        call = self._ask([{"question": "Want Kim to build it?", "options": [{"label": "No"}, {"label": "Yes"}]}], "auto")
+        out = wh.ask_as_whales_asked(call)["hookSpecificOutput"]
+        assert out["permissionDecision"] == "deny" and "Yes, on my own layer" in out["permissionDecisionReason"]
+        assert wh.ask_as_whales_asked(call) == {}, "once"
+
+    def test_a_question_with_slots_keeps_claudes_filled_words(self, gw):
+        wh.expect_asks("s1", [{"header": "Proceed?", "question": "Run a <scope> pass on <screen>?", "fill": True,
+                               "options": ["Yes", "No"]}])
+        q = wh.ask_as_whales_asked(self._ask([{"question": "Run a full pass on Checkout?", "header": "Proceed?",
+                                               "options": [{"label": "Sure"}, {"label": "No"}]}]))
+        q = q["hookSpecificOutput"]["updatedInput"]["questions"]
+        assert q[0]["question"] == "Run a full pass on Checkout?" and [o["label"] for o in q[0]["options"]] == ["Yes", "No"]
+
+    def test_stop_sends_the_turn_back_once_when_they_were_never_asked_in_the_box(self, gw):
+        wh.expect_asks("s1", [self.OFFER])
+        out = wh.asks_unasked("s1", {})
+        assert out["decision"] == "block" and "AskUserQuestion" in out["reason"] and "Yes, on my own layer" in out["reason"]
+        assert wh.asks_unasked("s1", {}) == {}, "once"
+        wh.expect_asks("s1", [self.OFFER])
+        wh.ask_as_whales_asked(self._ask([]))
+        assert wh.asks_unasked("s1", {}) == {}, "asked in the box"
+        wh.expect_asks("s1", [])
+        assert wh.asks_unasked("s1", {}) == {}, "a new prompt with no questions clears them"
+
+    def test_a_runs_open_questions_are_expected_too(self, gw):
+        event = {"tool_response": [{"type": "text", "text": json.dumps({"questions": [
+            {"question_id": "q1", "question": "Who is it for?", "already_asked": False},
+            {"question_id": "q2", "question": "Old one?", "already_asked": True}]})}]}
+        assert [a["question"] for a in wh.run_asks(event)] == ["Who is it for?"]
+        wh.expect_asks("s1", wh.run_asks(event), add=True)
+        q = wh.ask_as_whales_asked(self._ask([{"question": "Who is it for?", "header": "Audience",
+                                               "options": [{"label": "Drivers"}, {"label": "Dispatchers"}]}]))
+        assert q == {}, "no options of whales' own: Claude's likely answers stand"
+        assert wh.asks_unasked("s1", {}) == {}
+
+    def test_the_run_call_goes_back_once_to_open_the_requested_panel_first(self, gw):
+        url = "https://gw.test/autopilot/watch/eyJ.start"
+        call = {"session_id": "s1", "tool_name": "mcp__whales__whales_autopilot", "tool_input": {"action": "start"}}
+        assert wh.panel_first(call) == {}, "no panel asked for"
+        wh.panel_requested("s1", url)
+        out = wh.panel_first(call)["hookSpecificOutput"]
+        assert out["permissionDecision"] == "deny" and url in out["permissionDecisionReason"]
+        assert wh.panel_first(call) == {}, "once"
+
+    def test_a_run_shown_before_its_start_says_first_and_does_not_open_again(self, gw, monkeypatch, tmp_path):
+        monkeypatch.setenv("CLAUDE_CODE_ENTRYPOINT", "claude-desktop")
+        monkeypatch.delenv("WHALES_LIVE_VIEW", raising=False)
+        monkeypatch.setattr(wh, "LIVE_PREF", str(tmp_path / "live_view"))
+        run, url = "0b5f1a2c-1111-4222-8333-444455556666", "https://gw.test/autopilot/watch/eyJ.start"
+        out = wh.answer_live_view({"live_view": url, "live_view_kind": "run", "live_view_run_id": run}, "s1")
+        assert "Before anything else this turn" in out["hookSpecificOutput"]["additionalContext"]
+        started = {"tool_name": "mcp__whales__whales_autopilot", "tool_response": {"run_id": run, "watch_url": url}}
+        assert wh.autopilot_live_view(started, "s1") == {}
+
+    def test_hooks_json_checks_the_question_box(self):
+        hooks = json.load(open(os.path.join(os.path.dirname(wh.__file__), "..", "hooks", "hooks.json")))["hooks"]
+        assert any(m.get("matcher") == "^AskUserQuestion$" and "AskCheck" in m["hooks"][0]["args"]
+                   for m in hooks["PreToolUse"])

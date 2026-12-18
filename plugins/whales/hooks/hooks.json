@@ -36,6 +36,17 @@
             "timeout": 5
           }
         ]
+      },
+      {
+        "matcher": "^AskUserQuestion$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "${CLAUDE_PLUGIN_ROOT}/scripts/whales_hook.py",
+            "args": ["--event", "AskCheck"],
+            "timeout": 5
+          }
+        ]
       }
     ],
     "UserPromptSubmit": [
