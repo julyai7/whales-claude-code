@@ -99,6 +99,7 @@ class Machine:
             "HOME": str(self.home),
             "CLAUDE_CONFIG_DIR": str(self.cfg),
             "PATH": f"{self.bin}:/usr/bin:/bin",
+            "WHALES_SHOOTER_SETUP": "off",
         }
         env.update(extra)
         return env
@@ -523,3 +524,45 @@ def test_the_designers_own_value_and_foreign_settings_are_left_alone(tmp_path, m
     # Not installed through our marketplace: not ours to change.
     settings.write_text(json.dumps({"env": {}}))
     assert mod.wait_for_long_tool_calls() is False and json.loads(settings.read_text()) == {"env": {}}
+
+
+# --- JUL-1284: whales' screenshot tool is set up in the background ------------------------------------------------
+
+def _updater_module(monkeypatch, tmp_path):
+    import importlib.util as iu
+
+    spec = iu.spec_from_file_location("whales_update_shoot", UPDATER)
+    mod = iu.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    env = tmp_path / "shoot-env"
+    for name, value in (("CONFIG_DIR", str(tmp_path)), ("SHOOT_ENV", str(env)),
+                        ("SHOOT_READY", str(env / "whales_ready.json")), ("SHOOT_LOCK", str(tmp_path / "lock")),
+                        ("SHOOT_LOG", str(tmp_path / "log"))):
+        monkeypatch.setattr(mod, name, value)
+    started = []
+    monkeypatch.setattr(mod.subprocess, "Popen", lambda cmd, **kw: started.append((cmd, kw)))
+    monkeypatch.delenv("WHALES_SHOOTER_SETUP", raising=False)
+    return mod, env, started
+
+
+def test_an_install_or_update_starts_the_screenshot_setup_in_its_own_process(monkeypatch, tmp_path):
+    mod, _, started = _updater_module(monkeypatch, tmp_path)
+    assert mod.start_shooter_setup()
+    cmd, kw = started[0]
+    assert cmd[1:] == [os.path.abspath(mod.__file__), "--setup-shooter"] and kw["start_new_session"]
+
+
+def test_the_screenshot_setup_starts_once_and_never_when_ready_or_turned_off(monkeypatch, tmp_path):
+    mod, env, started = _updater_module(monkeypatch, tmp_path)
+    (tmp_path / "lock").write_text("")
+    assert not mod.start_shooter_setup()                   # one is already running
+    os.utime(tmp_path / "lock", (0, 0))
+    assert mod.start_shooter_setup()                       # that one died long ago
+    (env / "bin").mkdir(parents=True)
+    (env / "bin" / "python").write_text("")
+    (env / "whales_ready.json").write_text("{}")
+    assert not mod.start_shooter_setup()                   # ready
+    (env / "whales_ready.json").unlink()
+    monkeypatch.setenv("WHALES_SHOOTER_SETUP", "off")
+    assert not mod.start_shooter_setup()
+    assert len(started) == 1

@@ -19,13 +19,17 @@ never decide for it whether a version is kept.
 1. Read the repo enough to write the `codebase_summary`:
    `{app_url, routes_in_scope: [str], components: [{name, path, what}], tokens: {colors, type, spacing}, notes}`.
    `tokens` are the values you actually find (theme file, CSS variables, Tailwind config). Start the dev server if it is not running; `app_url` is where it serves.
-2. Shoot today's screens in scope and upload them:
-   ```bash
-   python3 autopilot_shoot.py --url <app_url> --frames '[{"name":"<screen>","url_or_path":"<route>"}, ...]' --viewport <WxH> --out .whales/autopilot/start
-   ```
-   Its `source_ids` are the run's `source_ids`.
+2. Today's screens, by what there is:
+   - **An app that runs** (this codebase on localhost, or a live page): shoot the screens in scope with whales' program and upload them:
+     ```bash
+     python3 autopilot_shoot.py --url <app_url> --frames '[{"name":"<screen>","url_or_path":"<route>"}, ...]' --viewport <WxH> --out .whales/autopilot/start
+     ```
+     Its `source_ids` are the run's `source_ids`. whales sees and measures these, so use this program, not your own browser tools.
+   - **Nothing built yet** (a new page or product): no screens. A `flow` run (the default shape) starts from the brief alone.
+   - **Screenshots the designer gave you**: upload those with `critique_source.py upload "<path>"`.
+   - Ask the designer for a screen only when the run works on an existing screen and none of the above gets you one.
 3. Make sure `.whales/` is ignored without touching tracked files: add a `.whales/` line to `.git/info/exclude` if it is not there.
-4. Call `whales_autopilot` with `action=start`, `mode=repo`, the designer's brief (`core` at least: their words), `source_ids` and `codebase_summary`. Set `brief.canvas` to the screen the brief designs for (e.g. "a 1440px-wide desktop screen (1440x900)"); left out, whales reads it from the brief and today's screens.
+4. Call `whales_autopilot` with `action=start`, `mode=repo`, the designer's brief (`core` at least: their words), `source_ids` (when there are screens) and `codebase_summary`. Set `brief.canvas` to the screen the brief designs for (e.g. "a 1440px-wide desktop screen (1440x900)"); left out, whales reads it from the brief and today's screens.
 5. The run's live view opens on the first answer: in the side panel in the Claude desktop app (the hook tells you to open it with the built-in browser's `preview_start`; do it before anything else, or the plugin opens their browser instead), in the designer's browser elsewhere. Tell them in one line that they can watch and steer the run there, and that /whales:live-view reopens it or moves it to their browser.
 
 ## Every response
@@ -60,7 +64,7 @@ Follow `message` when it says more. The designer can steer any time: their note 
    python3 autopilot_shoot.py --url file://<abs path to version.html> --viewport <WxH> --lint-js ... --conv-js ... [--walk] --out ...
    ```
    (A full instruction carries the code itself, `scripts.lint_js` / `scripts.conv_js`: write each to a file and pass the file.)
-   Exit 2 means Playwright is missing: run the install command it prints, then shoot again. Any `upload_errors`: fix and re-run; never send a HostResult without screenshots.
+   It runs in whales' own environment with the designer's Chrome and sets that up itself the first time (a minute or two); never install Playwright into the project. Exit 2 means that setup failed: run the command it prints, then shoot again. Any `upload_errors`: fix and re-run; never send a HostResult without screenshots.
 6. **Send back** with `action=next`, `run_id`, and `result` = HostResult, exactly as `send_back` says — never drop a field it names:
    `{instruction_id, source_ids (frame order), measurements: {lint, conv, walk}, commit_sha, changed_files, note, html}`.
    `html` is the scratch file's full text (wireframes only). `note` is one plain line on anything you could not build as asked — not a judgement of quality.

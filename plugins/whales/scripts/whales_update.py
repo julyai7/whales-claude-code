@@ -43,6 +43,7 @@ Modes:
       because Claude Code and Cursor opening together would otherwise run two
       `marketplace update`s, which collide and both fail.
   --sync [--source DIR|URL] [--enable-cursor-hooks]
+  --setup-shooter    set up whales' screenshot tool for background runs and wait until it is ready
       Only the files outside the plugin, from the given plugin copy. The
       installer's last step.
   --install-cursor-hooks FILE
@@ -90,6 +91,17 @@ CLI = os.path.join(SCRIPTS, "whales_cli.py")
 LAUNCHER = os.path.join(BIN_DIR, "whales")
 # The version of the files above; also read by pre-0.6.0 Cursor wrappers.
 RUNTIME_VERSION = os.path.join(SCRIPTS, "capture_hook.version")
+
+# whales' screenshot tool for background runs (JUL-1284): Playwright in an environment whales owns, so a run never
+# installs it mid-job into the designer's project. It drives the designer's own Chrome; Playwright's Chromium is
+# downloaded only on a machine without Chrome. Set up in the background, at install and on each update until ready.
+SHOOT_ENV = os.path.join(CONFIG_DIR, "shoot-env")
+SHOOT_READY = os.path.join(SHOOT_ENV, "whales_ready.json")
+SHOOT_LOCK = os.path.join(CONFIG_DIR, "shoot-setup.lock")
+SHOOT_LOG = os.path.join(CONFIG_DIR, "shoot-setup.log")
+SHOOT_SETUP = "python3 ~/.whales/scripts/whales_update.py --setup-shooter"
+PLAYWRIGHT = "playwright>=1.45,<2"
+SHOOT_SETUP_SECONDS = 20 * 60
 # Present in every Cursor wrapper from 0.6.0 on. A wrapper without it is the
 # installer's old heredoc, which the capture hook replaces (see whales_hook.py).
 WRAPPER_MARKER = "WHALES_CURSOR_WRAPPER = 2"
@@ -504,6 +516,99 @@ def wait_for_long_tool_calls() -> bool:
     return True
 
 
+def shoot_python() -> str:
+    return os.path.join(SHOOT_ENV, "Scripts", "python.exe") if os.name == "nt" else \
+        os.path.join(SHOOT_ENV, "bin", "python")
+
+
+def shooter_ready() -> bool:
+    return os.path.isfile(SHOOT_READY) and os.path.isfile(shoot_python())
+
+
+def _shoot_setup_running() -> bool:
+    try:
+        return time.time() - os.path.getmtime(SHOOT_LOCK) < SHOOT_SETUP_SECONDS
+    except OSError:
+        return False
+
+
+def start_shooter_setup() -> bool:
+    """Starts the screenshot tool's setup in its own process, so neither an install nor an update waits on it.
+    Nothing when it is ready, already being set up, or turned off (WHALES_SHOOTER_SETUP=off)."""
+    if os.environ.get("WHALES_SHOOTER_SETUP", "").lower() in ("off", "0", "no") or shooter_ready() \
+            or _shoot_setup_running():
+        return False
+    os.makedirs(CONFIG_DIR, exist_ok=True)
+    with open(SHOOT_LOG, "ab") as out:
+        subprocess.Popen([sys.executable, os.path.abspath(__file__), "--setup-shooter"],
+                         stdin=subprocess.DEVNULL, stdout=out, stderr=out, start_new_session=True, close_fds=True)
+    return True
+
+
+_CHROME_CHECK = ("from playwright.sync_api import sync_playwright\n"
+                 "with sync_playwright() as p:\n    p.chromium.launch(channel='chrome').close()\n")
+
+
+def _step(cmd: list[str], timeout: int) -> bool:
+    print("$ " + " ".join(cmd), flush=True)
+    try:
+        r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"  failed: {exc}", flush=True)
+        return False
+    print(f"  exit {r.returncode}: {(r.stdout + r.stderr).strip()[-1500:]}", flush=True)
+    return r.returncode == 0
+
+
+def setup_shooter() -> int:
+    """Sets the screenshot tool up and waits until it is ready (the shoot program runs this when it isn't yet).
+    When another setup is running, waits for that one instead."""
+    if shooter_ready():
+        print(f"whales' screenshot tool is ready ({_read_text(SHOOT_READY)})")
+        return 0
+    os.makedirs(CONFIG_DIR, exist_ok=True)
+    deadline = time.time() + SHOOT_SETUP_SECONDS
+    while True:
+        try:
+            fd = os.open(SHOOT_LOCK, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+            os.close(fd)
+            break
+        except FileExistsError:
+            if not _shoot_setup_running():
+                os.remove(SHOOT_LOCK)          # a setup that died long ago
+            elif time.time() > deadline:
+                print("whales' screenshot tool is still being set up; try again in a few minutes")
+                return 1
+            else:
+                time.sleep(3)
+                if shooter_ready():
+                    return 0
+    try:
+        py = shoot_python()
+        if not os.path.isfile(py) and not _step([sys.executable, "-m", "venv", SHOOT_ENV], 300):
+            print("could not create ~/.whales/shoot-env (python3's venv module is missing?)")
+            return 1
+        if not _step([py, "-m", "pip", "install", "--quiet", "--disable-pip-version-check", "--upgrade",
+                      PLAYWRIGHT], 900):
+            print("could not install Playwright into ~/.whales/shoot-env")
+            return 1
+        browser = "chrome" if _step([py, "-c", _CHROME_CHECK], 120) else ""
+        if not browser:
+            # No Chrome on this machine (or it would not start headless): Playwright's own Chromium, once
+            if not _step([py, "-m", "playwright", "install", "chromium"], 900):
+                print("could not download a browser for whales' screenshot tool")
+                return 1
+            browser = "chromium"
+        _write_atomic(SHOOT_READY, json.dumps({"browser": browser, "at": int(time.time())}).encode())
+        print(f"whales' screenshot tool is ready (browser: {browser})")
+        return 0
+    finally:
+        try:
+            os.remove(SHOOT_LOCK)
+        except OSError:
+            pass
+
+
 def install_launcher() -> None:
     _write_atomic(LAUNCHER, LAUNCHER_TEXT.encode(), 0o755)
     # ~/.local/bin is on PATH wherever Claude Code's own installer ran. Only a
@@ -564,6 +669,11 @@ def sync(source, version: str, enable_cursor_hooks: bool = False) -> bool:
             log(f"added {added} allow rules")
     except OSError as exc:
         log(f"allow rules not updated: {exc}")
+    try:
+        if start_shooter_setup():
+            log("setting up whales' screenshot tool in the background (~/.whales/shoot-setup.log)")
+    except OSError as exc:
+        log(f"screenshot tool setup not started: {exc}")
     try:
         if wait_for_long_tool_calls():
             log("Claude Code now waits for long whales calls instead of moving them to the background")
@@ -693,7 +803,11 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--source", default="")
     parser.add_argument("--enable-cursor-hooks", action="store_true")
+    parser.add_argument("--setup-shooter", action="store_true")
     args, _ = parser.parse_known_args(argv)
+
+    if args.setup_shooter:
+        return setup_shooter()
 
     if args.install_cursor_hooks is not None:
         return install_cursor_hooks(args.install_cursor_hooks)

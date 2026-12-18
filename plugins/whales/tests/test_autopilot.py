@@ -14,6 +14,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -683,13 +684,78 @@ class TestShootUpload:
         assert shoot.upload_helper().endswith("universal-critique/critique_source.py")
 
 
-def test_without_playwright_it_exits_2_with_the_install_commands(monkeypatch, capsys):
+def _no_playwright(monkeypatch):
     monkeypatch.setitem(sys.modules, "playwright", None)
     monkeypatch.setitem(sys.modules, "playwright.sync_api", None)
+    monkeypatch.delenv(shoot.REEXEC, raising=False)
+
+
+def test_without_playwright_it_runs_in_whales_own_env_never_installing_into_the_project(monkeypatch, tmp_path):
+    # JUL-1284: the env is ready: it re-runs itself there, with the same arguments
+    _no_playwright(monkeypatch)
+    env = tmp_path / "shoot-env"
+    (env / "bin").mkdir(parents=True)
+    (env / "whales_ready.json").write_text("{}")
+    monkeypatch.setattr(shoot, "SHOOT_ENV", str(env))
+    monkeypatch.setattr(shoot, "SHOOT_PY", str(env / "bin" / "python"))
+    ran = []
+    monkeypatch.setattr(shoot.os, "execv", lambda path, argv: ran.append((path, argv)) or (_ for _ in ()).throw(
+        SystemExit(0)))
+    monkeypatch.setattr(shoot.subprocess, "run", lambda *a, **k: pytest.fail("set up again though ready"))
+    with pytest.raises(SystemExit):
+        shoot.main(["--url", "http://localhost:3000", "--no-upload"])
+    assert ran[0][0] == str(env / "bin" / "python")
+    assert ran[0][1][1:] == [os.path.abspath(shoot.__file__), "--url", "http://localhost:3000", "--no-upload"]
+
+
+def test_not_set_up_yet_it_sets_whales_env_up_first(monkeypatch, tmp_path):
+    _no_playwright(monkeypatch)
+    env = tmp_path / "shoot-env"
+    updater = tmp_path / "whales_update.py"
+    updater.write_text("")
+    monkeypatch.setattr(shoot, "SHOOT_ENV", str(env))
+    monkeypatch.setattr(shoot, "SHOOT_PY", str(env / "bin" / "python"))
+    monkeypatch.setattr(shoot, "UPDATER", str(updater))
+    calls = []
+
+    def setup(cmd, **_):
+        calls.append(cmd)
+        (env / "bin").mkdir(parents=True)
+        (env / "bin" / "python").write_text("")
+        (env / "whales_ready.json").write_text("{}")
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(shoot.subprocess, "run", setup)
+    monkeypatch.setattr(shoot.os, "execv", lambda *a: (_ for _ in ()).throw(SystemExit(0)))
+    with pytest.raises(SystemExit):
+        shoot.main(["--url", "http://localhost:3000", "--no-upload"])
+    assert calls[0][1:] == [str(updater), "--setup-shooter"]
+
+
+def test_when_whales_env_cannot_be_set_up_it_exits_2_with_whales_setup_command(monkeypatch, tmp_path, capsys):
+    _no_playwright(monkeypatch)
+    monkeypatch.setattr(shoot, "SHOOT_ENV", str(tmp_path / "shoot-env"))
+    monkeypatch.setattr(shoot, "SHOOT_PY", str(tmp_path / "shoot-env" / "bin" / "python"))
+    monkeypatch.setattr(shoot, "UPDATER", str(tmp_path / "missing.py"))
     with pytest.raises(SystemExit) as exc:
         shoot.main(["--url", "http://localhost:3000", "--no-upload"])
     assert exc.value.code == 2
-    assert "pip install playwright && python -m playwright install chromium" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "whales_update.py --setup-shooter" in out and "pip install" not in out
+
+
+def test_the_browser_is_the_designers_chrome_then_chromium(monkeypatch):
+    tried = []
+
+    class _Chromium:
+        def launch(self, **how):
+            tried.append(how)
+            if how.get("channel") == "chrome":
+                raise RuntimeError("Chromium distribution 'chrome' is not found")
+            return "browser"
+
+    assert shoot.launch(SimpleNamespace(chromium=_Chromium())) == "browser"
+    assert tried == [{"channel": "chrome"}, {}]
 
 
 def _chromium_ready() -> bool:
