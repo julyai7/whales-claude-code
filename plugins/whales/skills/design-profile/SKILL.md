@@ -1,6 +1,6 @@
 ---
 name: design-profile
-description: Apply the designer's own established design conventions — their colours, type, spacing, radii — when they want UI built or checked in their own style, through the `whales` tool. Use when the designer asks for their conventions or style, asks whether something matches their design system, asks what they did before, or reacts to a design. Triggers on "use my conventions", "in my style", "restyle this in my style", "does this match my design system", "how did I handle this last time". Not for rebuilding a screen whales critiqued — that rebuild follows the critiqued screen.
+description: Apply the designer's own established design conventions — their colours, type, spacing, radii — when they want UI built or checked in their own style, through the `whales` tool. Use when the designer asks for their conventions or style, asks whether something matches their design system, asks what they did before, or reacts to a design. Triggers on "use my conventions", "in my style", "restyle this in my style", "does this match my design system", "how did I handle this last time". Also when they ask by the designer's name, as in "what would [designer name] do here" or "how would [designer name] approach this problem". Not for rebuilding a screen whales critiqued — that rebuild follows the critiqued screen.
 ---
 
 # Designing with this designer's own conventions
@@ -35,6 +35,21 @@ principles. Don't pad the gap with generic defaults presented as theirs.
 Ask `whales` rather than reasoning from this conversation. "How did I handle
 nav hierarchy last time?" has an actual recorded answer; an inferred one reads
 exactly like a real memory and isn't. Call it again for each follow-up.
+
+## When they ask by name
+
+"What would Maya do here?" and "How would Maya approach this problem?" are the
+same question as "what would I do", when Maya is the designer whose whales
+account this is. The person asking may be the designer or someone working with
+them. Ask whales with their words, e.g.
+`whales(request="how would Maya approach this empty state")`, and answer from
+what it returns: what they did in this situation before, and the conventions
+that apply. Where whales has nothing on it, say so; don't guess what they
+would do and present it as theirs.
+
+A name that isn't theirs (a well-known designer, a teammate) is not a whales
+question: whales only knows the signed-in designer. If you can't tell whose
+name it is, ask once.
 
 ## After you produce or revise a design
 
