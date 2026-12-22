@@ -754,7 +754,7 @@ def test_the_browser_is_the_designers_chrome_then_chromium(monkeypatch):
                 raise RuntimeError("Chromium distribution 'chrome' is not found")
             return "browser"
 
-    assert shoot.launch(SimpleNamespace(chromium=_Chromium())) == "browser"
+    assert shoot.launch(SimpleNamespace(chromium=_Chromium())).browser == "browser"
     assert tried == [{"channel": "chrome"}, {}]
 
 
@@ -1195,3 +1195,273 @@ class TestAskedAsWhalesAsked:
         hooks = json.load(open(os.path.join(os.path.dirname(wh.__file__), "..", "hooks", "hooks.json")))["hooks"]
         assert any(m.get("matcher") == "^AskUserQuestion$" and "AskCheck" in m["hooks"][0]["args"]
                    for m in hooks["PreToolUse"])
+
+
+# --- Dec 22 (JUL-1310): pages behind sign-in --------------------------------------
+
+def _text(html: str) -> str:
+    """The words a person would see in a small page (no scripts or styles), for the sign-in checks."""
+    from html.parser import HTMLParser
+
+    class _P(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.out, self.skip = [], 0
+
+        def handle_starttag(self, tag, attrs):
+            self.skip += tag in ("script", "style")
+
+        def handle_endtag(self, tag):
+            self.skip -= tag in ("script", "style")
+
+        def handle_data(self, data):
+            if not self.skip:
+                self.out.append(data)
+
+    p = _P()
+    p.feed(html)
+    return " ".join(" ".join(p.out).split())
+
+
+def _passwords(html: str) -> int:
+    return html.lower().count('type="password"')
+
+
+def _wall(html: str, requested: str, final: str = "") -> str:
+    return shoot.signin_wall(requested, final or requested, _text(html), _passwords(html))
+
+
+NAV = "<nav>whales Teach whales your taste Upload artifact Preference game Connect MCP Critique &amp; edit design " \
+      "No conversations yet. Settings</nav>"
+ARTICLE = "<p>" + "A long article about trail running, gear and routes through the hills. " * 20 + "</p>"
+
+
+class TestSignInWall:
+    def test_the_pages_own_please_sign_in_message_is_a_wall(self):
+        # The page from the ticket: the app's nav, and one line asking the visitor to sign in.
+        html = f"<body>{NAV}<main><p>Please sign in to set up MCP.</p></main></body>"
+        assert _wall(html, "https://app.example.test/mcp") == "a sign-in message and little else"
+        assert _wall("<p>You must be signed in to view this page.</p>", "https://app.example.test/x")
+        assert _wall("<p>Your session has expired.</p><a>Log in</a>", "https://app.example.test/x")
+
+    def test_a_redirect_to_a_sign_in_address_is_a_wall(self):
+        page = "<h1>Welcome</h1>"
+        assert _wall(page, "https://app.example.test/settings", "https://app.example.test/login?next=/settings") \
+            == "redirected to a sign-in page"
+        assert _wall(page, "https://app.example.test/settings", "https://accounts.example.test/o/oauth2/auth")
+        assert _wall(page, "https://app.example.test/settings", "https://app.example.test/users/sign_in")
+
+    def test_a_sign_in_form_is_a_wall(self):
+        html = ('<h1>Acme</h1><form><input name="email"><input type="password" name="pw">'
+                '<button>Sign in</button></form><a>Forgot password?</a>')
+        assert _wall(html, "https://app.example.test/") == "a sign-in form"
+
+    def test_ordinary_pages_are_not(self):
+        # A landing page whose nav says "Log in": a link, not a request to sign in.
+        landing = "<nav>Acme Pricing Docs Log in</nav><h1>Build faster</h1><a>Get started</a>"
+        assert _wall(landing, "https://acme.example.test/") == ""
+        # A settings page with a password box but no sign-in words.
+        settings = '<h1>Security</h1><label>Current password</label><input type="password"><button>Save</button>'
+        assert _wall(settings, "https://app.example.test/settings/security") == ""
+        # A long page that only mentions signing in.
+        assert _wall(ARTICLE + "<p>Please sign in to comment.</p>", "https://blog.example.test/post") == ""
+        assert _wall("<h1>Dashboard</h1><p>Welcome back.</p>", "https://app.example.test/home") == ""
+
+    def test_a_sign_in_page_asked_for_by_its_own_address_is_the_screen(self):
+        form = '<form><input type="password"><button>Log in</button></form><p>Please sign in to continue.</p>'
+        for url in ("https://app.example.test/login", "https://app.example.test/signup",
+                    "https://app.example.test/forgot-password", "https://auth.example.test/"):
+            assert _wall(form, url) == "", url
+
+    def test_files_and_boards_are_never_walls(self, tmp_path):
+        form = '<div id="window"><form><input type="password"><button>Sign in</button></form></div>'
+        assert _wall(form, "file:///tmp/w2.html") == ""
+        assert _wall(form, "file:///tmp/w2.html", "file:///tmp/w2.html") == ""
+
+    def test_origins_and_local_hosts(self):
+        assert shoot.origin("https://App.Example.test:8443/a?b=c#d") == "https://app.example.test:8443"
+        assert shoot.origin("file:///x.html") == ""
+        assert shoot.is_local("http://localhost:3000/a") and shoot.is_local("http://127.0.0.1:5173/")
+        assert shoot.is_local("file:///tmp/w2.html") and not shoot.is_local("https://app.example.test/")
+
+
+class TestSignInArgs:
+    @pytest.fixture(autouse=True)
+    def _playwright_present(self, monkeypatch):
+        # main() re-runs itself in whales' environment when Playwright is missing; these tests are about arguments.
+        monkeypatch.setitem(sys.modules, "playwright", SimpleNamespace())
+
+    def test_sign_in_parses_without_url(self):
+        args = shoot.build_parser().parse_args(["--sign-in", "https://app.example.test/mcp"])
+        assert args.sign_in == "https://app.example.test/mcp" and args.url is None
+
+    def test_neither_url_nor_sign_in_is_an_error(self, capsys):
+        with pytest.raises(SystemExit) as exc:
+            shoot.main([])
+        assert exc.value.code == 2 and "--url or --sign-in" in capsys.readouterr().err
+
+    def test_sign_in_runs_the_sign_in_window_and_prints_its_status(self, monkeypatch, capsys):
+        seen = []
+        monkeypatch.setattr(shoot, "sign_in", lambda url: seen.append(url) or {"status": "signed_in", "url": url})
+        monkeypatch.setattr(shoot, "run", lambda args: pytest.fail("shot instead of signing in"))
+        assert shoot.main(["--sign-in", "https://app.example.test/mcp"]) == 0
+        assert seen == ["https://app.example.test/mcp"]
+        assert json.loads(capsys.readouterr().out)["status"] == "signed_in"
+
+    def test_a_sign_in_that_timed_out_exits_1(self, monkeypatch, capsys):
+        monkeypatch.setattr(shoot, "sign_in", lambda url: {"status": "timed_out"})
+        assert shoot.main(["--sign-in", "https://app.example.test/mcp"]) == 1
+
+    def test_sign_in_needs_a_web_address(self, capsys):
+        with pytest.raises(SystemExit):
+            shoot.main(["--sign-in", "file:///tmp/x.html"])
+        assert "http or https" in capsys.readouterr().out
+
+    def test_a_wall_exits_3(self, monkeypatch, capsys):
+        monkeypatch.setattr(shoot, "run", lambda args: {"source_ids": [], "frames": [], "signin_wall": True})
+        assert shoot.main(["--url", "https://app.example.test/mcp"]) == 3
+
+    def test_the_sign_in_command_quotes_this_program_and_the_url(self):
+        cmd = shoot.sign_in_command("https://app.example.test/a b")
+        assert cmd.startswith("python3 ") and '--sign-in "https://app.example.test/a b"' in cmd
+        assert os.path.abspath(shoot.__file__) in cmd
+
+
+class TestBrowserProfile:
+    @pytest.fixture
+    def profile(self, tmp_path, monkeypatch):
+        path = tmp_path / ".whales" / "browser-profile"
+        monkeypatch.setattr(shoot, "PROFILE_DIR", str(path))
+        return path
+
+    def test_it_is_whales_own_folder_not_the_designers_chrome_profile(self):
+        assert shoot.PROFILE_DIR == os.path.join(os.path.expanduser("~"), ".whales", "browser-profile")
+
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX permissions")
+    def test_created_for_this_user_only(self, profile):
+        assert shoot.profile_dir() == str(profile)
+        assert (profile.stat().st_mode & 0o777) == 0o700
+
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX permissions")
+    def test_an_open_folder_is_closed_to_others(self, profile):
+        profile.mkdir(parents=True, mode=0o755)
+        profile.chmod(0o755)
+        shoot.profile_dir()
+        assert (profile.stat().st_mode & 0o777) == 0o700
+
+    def test_a_link_is_refused(self, profile, tmp_path):
+        elsewhere = tmp_path / "someone-elses-profile"
+        elsewhere.mkdir()
+        profile.parent.mkdir(parents=True)
+        profile.symlink_to(elsewhere)
+        with pytest.raises(OSError):
+            shoot.profile_dir()
+
+    def test_reading_the_signed_in_sites_creates_nothing(self, profile):
+        assert shoot.signed_in_origins() == set() and not profile.exists()
+
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX permissions")
+    def test_only_the_site_is_remembered_never_a_path_or_query(self, profile):
+        shoot.remember_sign_in("https://app.example.test/mcp?code=secret", "https://app.example.test/home")
+        shoot.remember_sign_in("http://localhost:3000/x")
+        saved = profile / shoot.SIGNED_IN_FILE
+        assert json.loads(saved.read_text()) == ["http://localhost:3000", "https://app.example.test"]
+        assert "secret" not in saved.read_text() and (saved.stat().st_mode & 0o777) == 0o600
+        assert shoot.signed_in_origins() == {"http://localhost:3000", "https://app.example.test"}
+
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX permissions")
+    def test_session_cookies_are_kept_for_the_next_shot_and_only_those(self, profile):
+        profile.mkdir(parents=True)
+        cookies = [{"name": "sess", "value": "1", "domain": "app.example.test", "path": "/", "expires": -1},
+                   {"name": "keep", "value": "2", "domain": "app.example.test", "path": "/", "expires": 2e9}]
+        added = []
+        ctx = SimpleNamespace(cookies=lambda: cookies, add_cookies=added.extend, close=lambda: None)
+        b = shoot.Browser.__new__(shoot.Browser)
+        b.context, b.browser, b.profile, b.profile_error = ctx, None, str(profile), ""
+        b.close()
+        kept = profile / shoot.SESSION_COOKIES_FILE
+        assert [c["name"] for c in json.loads(kept.read_text())] == ["sess"]
+        assert (kept.stat().st_mode & 0o777) == 0o600
+        b._restore_session_cookies()
+        assert [c["name"] for c in added] == ["sess"]
+
+    def test_a_profile_in_use_falls_back_to_a_fresh_browser(self, profile):
+        class _Chromium:
+            def launch_persistent_context(self, path, **how):
+                raise RuntimeError("profile in use")
+
+            def launch(self, **how):
+                return "browser"
+
+        b = shoot.launch(SimpleNamespace(chromium=_Chromium()), (390, 844), str(profile))
+        assert b.browser == "browser" and b.context is None and "profile in use" in b.profile_error
+        assert b.profile == ""
+
+
+# A site that keeps its sign-in in the page (like whales' web app), in a session cookie and in a lasting cookie.
+FAKE_APP = """<!doctype html><html><body><div id="root"></div><script>
+const c = document.cookie;
+const has = {local_storage: !!localStorage.getItem('jwt'), session_cookie: c.includes('sess=1'),
+             persistent_cookie: c.includes('keep=1')};
+const signed = has[new URLSearchParams(location.search).get('need') || 'local_storage'];
+document.getElementById('root').innerHTML = signed
+  ? '<h1>Dashboard</h1>' + '<p>Projects and recent activity.</p>'.repeat(4)
+  : '<p>Please sign in to see your dashboard.</p><a href="login.html">Sign in</a>';
+if (!signed && location.search.includes('auto=1')) setTimeout(() => location = 'login.html', 500);
+</script></body></html>"""
+# The designer signing in, played by the page itself a moment after it opens.
+FAKE_LOGIN = """<!doctype html><html><body><h1>Sign in</h1>
+<form><input name="email"><input type="password" name="pw"><button>Log in</button></form><script>
+setTimeout(() => { document.cookie = 'sess=1; path=/'; document.cookie = 'keep=1; path=/; max-age=86400';
+  localStorage.setItem('jwt', 'x'); location = 'app.html?auto=1'; }, 800);
+</script></body></html>"""
+
+
+@pytest.fixture
+def fake_site(tmp_path):
+    import functools
+    import http.server
+    import threading
+
+    site = tmp_path / "site"
+    site.mkdir()
+    (site / "app.html").write_text(FAKE_APP)
+    (site / "login.html").write_text(FAKE_LOGIN)
+
+    class _Quiet(http.server.SimpleHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(_Quiet, directory=str(site)))
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{srv.server_port}"
+    srv.shutdown()
+
+
+@needs_browser
+def test_sign_in_once_then_shots_are_signed_in(fake_site, tmp_path, monkeypatch, capsys):
+    """The JUL-1310 flow end to end on a local fake site: the first shot finds the wall and uploads nothing; the
+    designer signs in once; the next shots are of the page itself. (Headless here; a person sees a window.)"""
+    profile = tmp_path / "browser-profile"
+    monkeypatch.setattr(shoot, "PROFILE_DIR", str(profile))
+    app = f"{fake_site}/app.html"
+
+    def shot(url):
+        code = shoot.main(["--url", url, "--out", str(tmp_path / "out"), "--no-upload"])
+        return code, json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+
+    code, out = shot(app)
+    assert code == 3 and out["signin_wall"] and out["frames"][0]["signin_wall"]
+    assert "--sign-in" in out["sign_in"] and not profile.exists()  # no profile until the designer signs in
+
+    # Nobody signs in: it gives up after its time and says so.
+    assert shoot.sign_in(app, timeout_s=3, headed=False)["status"] == "timed_out"
+
+    done = shoot.sign_in(f"{app}?auto=1", timeout_s=60, headed=False)
+    assert done["status"] == "signed_in", done
+    if os.name != "nt":
+        assert (profile.stat().st_mode & 0o777) == 0o700
+
+    for need in ("local_storage", "persistent_cookie", "session_cookie"):
+        code, out = shot(f"{app}?need={need}")
+        assert code == 0 and "signin_wall" not in out and not out["frames"][0].get("signin_wall"), (need, out)

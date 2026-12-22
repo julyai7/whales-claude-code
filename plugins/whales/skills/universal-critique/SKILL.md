@@ -60,6 +60,25 @@ save it to a file once, exactly as pasted, then upload that file.
 **A live web page or a Figma link** — `whales(intent="critique", url=…,
 client_session_id=…)`. A Figma link critiques every screen in the file.
 
+**A live page behind sign-in** — whales' own browser isn't signed in, so a
+`url=` critique of it comes back as the sign-in page ("Please sign in…", a
+login form). When that happens, or you know the page needs sign-in, don't
+critique the sign-in page. Offer the designer first, in one line: "This page
+needs you signed in. Sign in here and I'll take it from there (or paste a
+screenshot)." When they agree:
+
+```bash
+python3 "<this skill's base directory>/../whales-autopilot/autopilot_shoot.py" --sign-in "<url>"
+python3 "<this skill's base directory>/../whales-autopilot/autopilot_shoot.py" --url "<url>"
+```
+
+The first opens a whales browser window and waits until they've signed in
+(give it a 6-minute timeout). The second shoots the page signed in and uploads
+it: critique its `source_ids[0]` with `whales(intent="critique",
+source_id=…)`, not `url=`. If the shot still reports `signin_wall`, ask for a
+screenshot. The sign-in stays in whales' own browser on this machine; nothing
+of it is uploaded.
+
 **While whales works, don't write a critique or findings of your own**, even
 though you can see the screen. A second analysis the designer can't tell apart
 from whales' is worse than waiting.
