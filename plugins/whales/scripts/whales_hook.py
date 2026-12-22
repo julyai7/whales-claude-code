@@ -45,6 +45,7 @@ closed from the server side by any transport choice.
 from __future__ import annotations
 
 import argparse
+import base64
 import functools
 import glob
 import hashlib
@@ -3408,7 +3409,11 @@ def panel_opened(event: dict) -> None:
     path = _panel_pending_path(session_id)
     pending = _read_json(path, {})
     url = str((event.get("tool_input") or {}).get("url") or "")
-    if pending.get("url") and url.rstrip("/") == str(pending["url"]).rstrip("/"):
+    run = _watch_run_id(url)
+    if run:   # Dec 21: this run's view is open beside the chat; its later links (a fresh token) are the same page
+        _shown_once(session_id, f"panel|{run}")
+    if pending.get("url") and (url.rstrip("/") == str(pending["url"]).rstrip("/")
+                               or (run and run == _watch_run_id(str(pending["url"])))):
         try:
             os.remove(path)
         except OSError:
@@ -3472,13 +3477,16 @@ def expect_asks(session_id: str, asks, *, add: bool = False) -> None:
     got = [c for c in (_clean_ask(a) for a in (asks or [])) if c]
     path = _asks_path(session_id)
     state = _read_json(path, {}) if add else {}
+    # Dec 21 (Eun): a question the designer already answered this turn never comes back (asks_answered)
+    done = set(state.get("answered") or [])
+    got = [a for a in got if _norm(a["question"]) not in done]
     if add and not got:
         return
     known = {a["question"] for a in state.get("asks") or []}
     state["asks"] = [*(state.get("asks") or []), *[a for a in got if a["question"] not in known]][-_ASK_MAX:]
     state.update({"asked": False, "nudged": False, "sent_back": False, "at": time.time()})
     try:
-        if state["asks"]:
+        if state["asks"] or state.get("answered"):
             _write_json(path, state)
         elif os.path.isfile(path):
             os.remove(path)
@@ -3554,6 +3562,54 @@ def ask_as_whales_asked(event: dict) -> dict:
                                          + json.dumps({"questions": fixed}, ensure_ascii=False))}}
     return {"hookSpecificOutput": {"hookEventName": "PreToolUse",
                                    "updatedInput": {**tool_input, "questions": fixed}}}
+
+
+# Dec 21 (Eun's session): the list only ever grew. A question stayed on it after the designer answered it, so the next
+# question whales gave pulled every answered one back into the box ("Have a brief or PRD handy?" three times, the offer's
+# "Would you like to take it?" after the run had started), and in auto mode each pull showed as "Blocked". An answer
+# (or a skip, or a message sent instead: they saw it) now takes the question off, for the rest of the turn.
+_ANSWERED_MAX = 40
+
+
+def asks_answered(event: dict) -> None:
+    """PostToolUse on AskUserQuestion: the questions that were in the box leave the list of whales' questions to ask,
+    and are remembered as answered until the designer's next prompt, so a later answer can't add them back."""
+    session_id = str(event.get("session_id") or "")
+    if not session_id or event.get("tool_name") != _ASK_TOOL:
+        return
+    tool_input = event.get("tool_input") if isinstance(event.get("tool_input"), dict) else {}
+    shown = [q for q in tool_input.get("questions") or [] if isinstance(q, dict) and str(q.get("question") or "").strip()]
+    if not shown:
+        return
+    path = _asks_path(session_id)
+    state = _read_json(path, {})
+    ours = [a for a in (_clean_ask(a) for a in state.get("asks") or []) if a]
+    left = [a for a in ours if not any(_same_question(q, a) for q in shown)]
+    gone = [a for a in ours if a not in left]
+    done = [*(state.get("answered") or []), *[_norm(q.get("question")) for q in shown],
+            *[_norm(a["question"]) for a in gone]]
+    state.update({"asks": left, "answered": list(dict.fromkeys(done))[-_ANSWERED_MAX:], "sent_back": False,
+                  "asked": state.get("asked", False) or not left})
+    try:
+        _write_json(path, state)
+    except OSError:
+        pass
+
+
+def asks_to_ask(session_id: str) -> dict:
+    """PostToolUse on whales_autopilot: the questions left to ask, as the exact AskUserQuestion input, so Claude's first
+    call already matches (in auto mode a call that doesn't is sent back, and the designer sees "Blocked"). ``{}`` when
+    there are none, or none whales gave options for (Claude writes the likely answers for those)."""
+    if not session_id:
+        return {}
+    ours = [a for a in (_clean_ask(a) for a in _read_json(_asks_path(session_id), {}).get("asks") or []) if a]
+    ready = [_as_asked(a, {}) for a in ours if len(a["options"]) >= 2 and not a["fill"]]
+    if not ready:
+        return {}
+    return {"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": (
+        "whales: when you ask the designer the run's questions, call AskUserQuestion once with exactly this input "
+        "(same words, same options in the same order; descriptions may stay empty), adding any question whales gave "
+        "without options after these: " + json.dumps({"questions": ready[:_ASK_MAX]}, ensure_ascii=False))}}
 
 
 def _ask_key(questions: list) -> str:
@@ -3705,10 +3761,34 @@ def autopilot_live_view(event: dict, session_id: str) -> dict:
     # the agent opened it (it can skip that while asking the question), so the designer's yes opens it there, once.
     if not first and not (started and mode == "panel"):
         return {}
+    # Dec 21 (Eun): the offer's view was opened beside the chat, and it turns into the run by itself; opening the run's
+    # link (a fresh token, so another tab) put a second live view in the chat.
+    if mode == "panel" and _panel_has(session_id, run):
+        return {}
     return show_live_view(url, mode, "PostToolUse", session_id)
 
 
 _RUN_UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+
+
+def _watch_run_id(url: str) -> str:
+    """The run a live-view link shows, read off its token's payload (the server signs ``run_id`` into it), or ""."""
+    m = re.search(r"/autopilot/watch/([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)\.", str(url or ""))
+    if not m:
+        return ""
+    try:
+        raw = m.group(2)
+        got = json.loads(base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4)))
+    except (ValueError, TypeError):
+        return ""
+    rid = str(got.get("run_id") or "") if isinstance(got, dict) else ""
+    return rid if _RUN_UUID_RE.fullmatch(rid) else ""
+
+
+def _panel_has(session_id: str, run: str) -> bool:
+    """Whether this session's agent already opened ``run``'s live view in the side panel (panel_opened)."""
+    key = hashlib.sha1(f"{session_id}|panel|{run}".encode()).hexdigest()[:24]
+    return bool(run) and os.path.isfile(os.path.join(AUTOPILOT_DIR, "watched", key))
 
 
 def _shown_once(session_id: str, run_or_url: str) -> bool:
@@ -3922,6 +4002,7 @@ def main() -> int:
         if args.source == "claude_code_hook":
             try:
                 expect_asks(session_id, run_asks(event), add=True)
+                out = merge_autopilot(out, asks_to_ask(session_id))
             except Exception:  # noqa: BLE001 — the check only
                 pass
         if out:
@@ -4002,6 +4083,12 @@ def main() -> int:
         save_critique_notes(event, folder)
         return 0
     if args.event == "QuestionAnswered":
+        # Dec 21: first, and whatever the turn's state (a run going on included): what was in the box is answered.
+        if args.source == "claude_code_hook":
+            try:
+                asks_answered(event)
+            except Exception:  # noqa: BLE001 — the check only
+                pass
         # The designer answered an AskUserQuestion widget: sent to whales, and its answer reaches Claude this turn.
         if turn_live:
             try:

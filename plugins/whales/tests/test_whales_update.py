@@ -526,6 +526,21 @@ def test_the_designers_own_value_and_foreign_settings_are_left_alone(tmp_path, m
     assert mod.wait_for_long_tool_calls() is False and json.loads(settings.read_text()) == {"env": {}}
 
 
+def test_the_upload_helper_is_allowed_unless_the_designer_said_otherwise(tmp_path, monkeypatch):
+    """Dec 21 (Eun): auto mode blocked Claude's upload of her own screenshot as data leaving the machine."""
+    mod = _updater(tmp_path, monkeypatch)
+    rule = "Bash(python3 ~/.whales/scripts/critique_source.py upload:*)"
+    settings = tmp_path / "settings.json"
+    settings.write_text(json.dumps({"extraKnownMarketplaces": {mod.MARKETPLACE: {}}, "permissions": {"allow": ["Bash(ls:*)"]}}))
+    assert mod.allow_whales_tools() > 0
+    allow = json.loads(settings.read_text())["permissions"]["allow"]
+    assert allow[0] == "Bash(ls:*)" and allow.count(rule) == 1 and "mcp__plugin_whales_whales__whales" in allow
+    assert mod.allow_whales_tools() == 0, "added once"
+    settings.write_text(json.dumps({"extraKnownMarketplaces": {mod.MARKETPLACE: {}}, "permissions": {"ask": [rule]}}))
+    mod.allow_whales_tools()
+    assert rule not in json.loads(settings.read_text())["permissions"]["allow"], "theirs to decide"
+
+
 # --- JUL-1284: whales' screenshot tool is set up in the background ------------------------------------------------
 
 def _updater_module(monkeypatch, tmp_path):

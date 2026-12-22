@@ -1126,6 +1126,71 @@ class TestAskedAsWhalesAsked:
         started = {"tool_name": "mcp__whales__whales_autopilot", "tool_response": {"run_id": run, "watch_url": url}}
         assert wh.autopilot_live_view(started, "s1") == {}
 
+    # Dec 21 (Eun's session): answered questions came back with every new one, and in auto mode showed as "Blocked"
+    BRIEF = {"header": "Run question", "question": "Have a brief or PRD handy? Paste it and I'll only ask what it doesn't answer.",
+             "options": [{"label": "No, ask me"}, {"label": "Here it is (paste it)"}]}
+    WHO = {"header": "Run question", "question": "Who it's for? My guess: A new member in Singapore.",
+           "options": [{"label": "Yes, that's right"}, {"label": "A returning member"}]}
+
+    def _answered(self, questions):
+        return {"session_id": "s1", "tool_name": "AskUserQuestion",
+                "tool_input": {"questions": questions, "answers": {q["question"]: "x" for q in questions}}}
+
+    def _shown(self, ask):
+        return {"question": ask["question"], "header": ask["header"], "multiSelect": False,
+                "options": [{"label": o["label"], "description": ""} for o in ask["options"]]}
+
+    def test_an_answered_question_never_comes_back_with_the_next_ones(self, gw):
+        wh.expect_asks("s1", [self.OFFER])                      # the prompt's offer
+        wh.asks_answered(self._answered([self._shown(self.OFFER)]))   # they said yes
+        wh.expect_asks("s1", [self.BRIEF], add=True)            # the run's first question
+        call = self._ask([self._shown(self.BRIEF)], "auto")
+        assert wh.ask_as_whales_asked(call) == {}, "just the brief question: nothing sent back, no 'Blocked'"
+        wh.asks_answered(self._answered([self._shown(self.BRIEF)]))
+        wh.expect_asks("s1", [self.BRIEF, self.WHO], add=True)  # the run hands the brief question over again
+        out = wh.asks_to_ask("s1")["hookSpecificOutput"]["additionalContext"]
+        assert "Who it's for?" in out and "Have a brief" not in out and "Want Kim" not in out
+        assert wh.ask_as_whales_asked(self._ask([self._shown(self.WHO)], "auto")) == {}
+
+    def test_a_skipped_question_or_a_message_sent_instead_counts_as_seen(self, gw):
+        wh.expect_asks("s1", [self.OFFER, self.BRIEF])
+        wh.asks_answered({"session_id": "s1", "tool_name": "AskUserQuestion",
+                          "tool_input": {"questions": [self._shown(self.OFFER), self._shown(self.BRIEF)]}})
+        assert wh.asks_to_ask("s1") == {} and wh.asks_unasked("s1", {}) == {}
+
+    def test_a_new_prompt_may_ask_the_same_words_again(self, gw):
+        wh.expect_asks("s1", [self.OFFER])
+        wh.asks_answered(self._answered([self._shown(self.OFFER)]))
+        wh.expect_asks("s1", [self.OFFER])                      # a later prompt's new offer, same words
+        assert "Want Kim" in wh.asks_to_ask("s1")["hookSpecificOutput"]["additionalContext"]
+
+    def test_the_exact_input_handed_over_is_what_the_check_accepts(self, gw):
+        wh.expect_asks("s1", [self.WHO], add=False)
+        text = wh.asks_to_ask("s1")["hookSpecificOutput"]["additionalContext"]
+        given = json.loads(text[text.index("{"):])
+        assert wh.ask_as_whales_asked(self._ask(given["questions"], "auto")) == {}
+
+    def test_the_run_view_opened_as_the_offer_is_not_opened_again(self, gw, monkeypatch, tmp_path):
+        import base64 as b64
+        monkeypatch.setenv("CLAUDE_CODE_ENTRYPOINT", "claude-desktop")
+        monkeypatch.delenv("WHALES_LIVE_VIEW", raising=False)
+        monkeypatch.setattr(wh, "LIVE_PREF", str(tmp_path / "live_view"))
+        run = "9c4d4859-edf8-4a7d-8ed2-d8cb9fd13991"
+
+        def link(exp):
+            body = b64.urlsafe_b64encode(json.dumps({"run_id": run, "exp": exp}).encode()).decode().rstrip("=")
+            return f"https://gw.test/autopilot/watch/eyJhbGciOiJIUzI1NiJ9.{body}.sig{exp}"
+
+        offer, started_link = link(1), link(2)
+        assert wh._watch_run_id(offer) == run and wh._watch_run_id("https://gw.test/autopilot/watch/bad") == ""
+        wh.panel_opened({"session_id": "s1", "tool_name": "mcp__Claude_Browser__preview_start", "tool_input": {"url": offer}})
+        started = {"tool_name": "mcp__whales__whales_autopilot",
+                   "tool_response": {"run_id": run, "watch_url": started_link}}
+        assert wh.autopilot_live_view(started, "s1") == {}, "the offer's pane turns into the run"
+        # a session whose agent never opened the offer still gets the run's view
+        other = wh.autopilot_live_view(started, "s2")
+        assert started_link in other["systemMessage"]
+
     def test_hooks_json_checks_the_question_box(self):
         hooks = json.load(open(os.path.join(os.path.dirname(wh.__file__), "..", "hooks", "hooks.json")))["hooks"]
         assert any(m.get("matcher") == "^AskUserQuestion$" and "AskCheck" in m["hooks"][0]["args"]
