@@ -24,7 +24,7 @@ never decide for it whether a version is kept.
      ```bash
      python3 autopilot_shoot.py --url <app_url> --frames '[{"name":"<screen>","url_or_path":"<route>"}, ...]' --viewport <WxH> --out .whales/autopilot/start
      ```
-     Its `source_ids` are the run's `source_ids`. whales sees and measures these, so use this program, not your own browser tools.
+     Its `source_ids` are the run's `source_ids`. whales sees and measures these, so use this program, not your own browser tools. A page behind sign-in: see [A page behind sign-in](#a-page-behind-sign-in).
    - **Nothing built yet** (a new page or product): no screens. A `flow` run (the default shape) starts from the brief alone.
    - **Screenshots the designer gave you**: upload those with `critique_source.py upload "<path>"`.
    - Ask the designer for a screen only when the run works on an existing screen and none of the above gets you one.
@@ -64,7 +64,7 @@ Follow `message` when it says more. The designer can steer any time: their note 
    python3 autopilot_shoot.py --url file://<abs path to version.html> --viewport <WxH> --lint-js ... --conv-js ... [--walk] --out ...
    ```
    (A full instruction carries the code itself, `scripts.lint_js` / `scripts.conv_js`: write each to a file and pass the file.)
-   It runs in whales' own environment with the designer's Chrome and sets that up itself the first time (a minute or two); never install Playwright into the project. Exit 2 means that setup failed: run the command it prints, then shoot again. Any `upload_errors`: fix and re-run; never send a HostResult without screenshots.
+   It runs in whales' own environment with the designer's Chrome and sets that up itself the first time (a minute or two); never install Playwright into the project. Exit 2 means that setup failed: run the command it prints, then shoot again. Exit 3 means a frame showed a sign-in page (below). Any `upload_errors`: fix and re-run; never send a HostResult without screenshots.
 6. **Send back** with `action=next`, `run_id`, and `result` = HostResult, exactly as `send_back` says — never drop a field it names:
    `{instruction_id, source_ids (frame order), measurements: {lint, conv, walk}, commit_sha, changed_files, note, html}`.
    `html` is the scratch file's full text (wireframes only). `note` is one plain line on anything you could not build as asked — not a judgement of quality.
@@ -79,6 +79,12 @@ python3 autopilot_shoot.py --url <app_url or the page panel.screen_hint names> -
 ```
 
 Each run starts a fresh browser, so repeat this task's earlier presses before the new one. Send back `{instruction_id, source_ids, panel: {pressed, changed, error?}}` from its output. Don't interpret what the user would think — whales does.
+
+## A page behind sign-in
+
+When `autopilot_shoot.py` marks a frame `signin_wall` (exit 3), the page showed its sign-in screen, and that frame was not uploaded. Never build from, send or critique the sign-in screen. Offer the designer first, in one line: "This page needs you signed in. Sign in here and I'll take it from there (or paste a screenshot)." When they agree, run the `sign_in` command it printed (`python3 autopilot_shoot.py --sign-in "<url>"`) with a 6-minute timeout: a whales browser window opens, they sign in, and it closes by itself. Then shoot again and carry on with the new `source_ids`; there is no paste step. If it still shows sign-in, or they'd rather not, ask for a screenshot and upload it with `critique_source.py upload`.
+
+The sign-in stays in whales' own browser profile on this machine (never uploaded); later shots of that site are signed in. On a live site they're signed in to, it presses no buttons (`presses_held_back`): say so in `note`. If the sign-in page *is* the screen in scope, shoot with `--keep-sign-in-page`.
 
 ## Rules
 
