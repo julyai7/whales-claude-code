@@ -122,6 +122,9 @@ ALLOW_TOOLS = (
     "get_rebuild_contract", "self_critique", "product_context",
 )
 ALLOW_PREFIXES = ("mcp__plugin_whales_whales__", "mcp__whales__")
+# Dec 21 (Eun): in auto mode, Claude's upload of the designer's own screenshot to whales was blocked as data leaving
+# the machine. Uploading their screens is what the helper is for, so its one command is allowed without a prompt.
+ALLOW_COMMANDS = ("Bash(python3 ~/.whales/scripts/critique_source.py upload:*)",)
 
 CHECK_INTERVAL = int(os.environ.get("WHALES_UPDATE_INTERVAL", "600"))
 STALE_LOCK_SECONDS = 15 * 60
@@ -477,6 +480,7 @@ def allow_whales_tools() -> int:
     theirs = set(perms.get("deny") or []) | set(perms.get("ask") or [])
     new = [prefix + tool for tool in ALLOW_TOOLS for prefix in ALLOW_PREFIXES
            if prefix + tool not in allow and prefix + tool not in theirs]
+    new += [rule for rule in ALLOW_COMMANDS if rule not in allow and rule not in theirs]
     if not new:
         return 0
     allow.extend(new)
