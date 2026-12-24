@@ -1,6 +1,6 @@
 ---
 name: universal-critique
-description: Have whales critique a screen the designer shares — a screenshot (pasted or dragged in), an HTML page, a live web page, or a Figma file — the same critique the whales web app gives, through the `whales` tool. Use when the designer asks for a critique, review or feedback on a screen or design ("critique this", "what's wrong with this page", "review my Figma file", "give me feedback on this screenshot"). This is whales critiquing THEIR screen; recording how the designer reacts to it is `whales(intent="feedback")` with the critique's id, a different thing.
+description: Have whales critique a screen the designer shares — a screenshot (pasted or dragged in), an HTML page, a live web page, or a Figma file — the same critique the whales web app gives, through the `whales` tool. Use when the designer asks for a critique, review or feedback on a screen or design ("critique this", "what's wrong with this page", "review my Figma file", "give me feedback on this screenshot"). Not for a pointed question about a screen that wants one answer ("what's the weakest part of this layout?", "is the header too big?", "which reads better?"): answer that yourself in a line or two. This is whales critiquing THEIR screen; recording how the designer reacts to it is `whales(intent="feedback")` with the critique's id, a different thing.
 ---
 
 # Universal critique
@@ -11,6 +11,9 @@ every call.
 
 Critique only when the designer asks for one. A screenshot on its own is not a
 request.
+A pointed question that wants one answer ("what's the weakest part of this
+layout?", "is the header too big?") is not a request either: answer it yourself,
+without this skill or whales.
 
 whales asks once before a critique starts, and you write that message: look at
 the screen and fill in whales' read of its goal and its product, e.g. "This
